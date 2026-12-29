@@ -31,6 +31,21 @@ test "unplugged, it gives what it had and then it is lost" {
     }
 }
 
+test "it is known that the person is being asked, and what they answer" {
+    provide { Fake } {
+        let m = Mic.open(Options {})?
+        defer Mic.close(move m)
+        assert !Mic.asking(m)
+        Fake.ask()
+        assert Mic.asking(m) && read_fails(mut m) == .None
+        Fake.answer(true)
+        assert !Mic.asking(m) && read_fails(mut m) == .None
+        Fake.answer(false)
+        assert !Mic.asking(m) && read_fails(mut m) == .Some(.NotAllowed)
+        assert open_fails(Options {}) == .Some(.NotAllowed)
+    }
+}
+
 test "a rate that is not of a voice is refused, with any microphone" {
     provide { Fake } {
         assert open_fails(Options { rate: 7999 }) == .Some(.BadRate)

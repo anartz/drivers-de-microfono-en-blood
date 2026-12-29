@@ -54,6 +54,9 @@ pub service Mic {
     /// Puts in `to` what has been heard since the last time, and says how many samples. If there is nothing yet it waits
     /// for something, `ms` at most: 0 does not wait, and `std.u64.MAX` is in practice for ever. Whoever does not read for five seconds loses what was said.
     fn read(mut line: Line, mut to: [i16], ms: u64) -> u64 fails { Error }
+    /// Whether the system is still asking the person if this program may listen: until they answer, `read` only brings
+    /// silence. If they say no, `read` fails with `NotAllowed`. It is up to date after each `read`, and only a Mac asks.
+    fn asking(line: Line) -> bool
     /// Stops listening.
     fn close(move line: Line)
 }
@@ -74,6 +77,7 @@ pub layer Live: Mic needs { Memory, Socket, Winmm, CoreAudio, std.sys.Clock, std
         if line.queue.len() > 0 { return queue_read(mut line.queue[0], mut to, ms)? }
         0
     }
+    fn asking(line: Line) -> bool { line.queue.len() > 0 && !line.queue[0].answered }
     fn close(move line: Line) {
         let Line { pulse, queue } = move line
         if std.os.target() is .Linux { for p in pulse { pulse_close(p) } }

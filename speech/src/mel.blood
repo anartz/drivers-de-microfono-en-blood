@@ -1,0 +1,63 @@
+/// What the model hears: how much there is of each of 80 pitches, a hundred times a second.
+namespace speech
+
+/// What it is given is 16000 numbers a second.
+pub const RATE: u32 = 16000
+/// How much is looked at each time, and how far apart.
+const WINDOW: u64 = 400
+const HOP: u64 = 160
+/// How many frequencies come out of a window, and the same with room to go by eights.
+const BINS: u64 = 201
+const WIDE: u64 = 208
+
+/// A window times each wave, straight or a quarter of a turn behind. With so few, there is nothing to gain from a
+/// faster transform.
+fn waves() -> Vec<f32> {
+    let turn = 6.283185307179586
+    let (cos, sin): (Vec<f64>, Vec<f64>) = ([], [])
+    for i in 0..WINDOW {
+        let a = turn * i.to_f64() / WINDOW.to_f64()
+        cos.push(std.f64.cos(a))
+        sin.push(std.f64.sin(a))
+    }
+    let out: Vec<f32> = Vec.with_capacity(2 * BINS * WINDOW)
+    for part in 0..2 {
+        for k in 0..BINS {
+            for i in 0..WINDOW {
+                let hann = 0.5 - 0.5 * cos[i]
+                let at = k * i % WINDOW
+                out.push((hann * if part == 0 { cos[at] } else { sin[at] }).to_f32())
+            }
+        }
+    }
+    out
+}
+
+/// The pitches of `sound`, `frames` times: past its end there is silence. `filters` is what each pitch takes of each
+/// frequency.
+fn pitches(waves: [f32], filters: [f32], sound: [f32], frames: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    // Each window is centred: before the beginning, what follows it is heard backwards.
+    let half = WINDOW / 2
+    let padded: Vec<f32> = Vec.filled(frames * HOP + WINDOW, 0.0f32)
+    for i in 0..half { if half - i < sound.len() { padded[i] = sound[half - i] } }
+    for i in 0..std.num.min<u64>(sound.len(), padded.len() - half) { padded[half + i] = sound[i] }
+    let turned: Vec<f32> = Vec.filled(frames * 2 * BINS, 0.0f32)
+    times_plain(waves, WINDOW, padded, HOP, frames, mut turned)
+    let power: Vec<f32> = Vec.filled(frames * WIDE, 0.0f32)
+    for t in 0..frames {
+        for k in 0..BINS {
+            let (a, b) = (turned[t * 2 * BINS + k], turned[t * 2 * BINS + BINS + k])
+            power[t * WIDE + k] = a * a + b * b
+        }
+    }
+    let out: Vec<f32> = Vec.filled(frames * (filters.len() / WIDE), 0.0f32)
+    times_plain(filters, WIDE, power, WIDE, frames, mut out)
+    let best = -10.0f32
+    for v in mut out {
+        v = std.f32.log10(std.f32.max(v, 0.000_000_000_1))
+        best = std.f32.max(best, v)
+    }
+    // Whatever is far below the loudest is left at the same depth.
+    for v in mut out { v = (std.f32.max(v, best - 8.0) + 4.0) / 4.0 }
+    out
+}

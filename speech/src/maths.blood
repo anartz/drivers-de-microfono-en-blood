@@ -1,0 +1,475 @@
+/// The arithmetic of the model: rows of weights times vectors, over all the processor's cores.
+///
+/// Everything is `f32` once it is out of the file. Fused multiply-add is not asked for: a processor from 2011 has none,
+/// and there each one would be a call to a function.
+namespace speech
+
+/// How many vectors go together through the same row of weights.
+const TOGETHER: u64 = 32
+
+/// How the numbers of a tensor are in the file.
+@derive(Copy, Eq)
+enum Kind { F32, F16, Q8 }
+
+/// A table of numbers inside the file of the model: `rows` of `cols` each, from the byte `at`.
+@derive(Copy)
+struct Tensor { kind: Kind = .F32, at: u64 = 0, rows: u64 = 0, cols: u64 = 0 }
+
+/// How many bytes a row takes. In `Q8`, 32 numbers are a scale in `f16` and a byte each.
+fn Tensor.row_bytes(t: Tensor) -> u64 {
+    match t.kind {
+        .F32 => t.cols * 4
+        .F16 => t.cols * 2
+        .Q8 => t.cols / 32 * 34
+    }
+}
+
+fn half(bytes: [u8], at: u64) -> f32 { std.f16.from_bits(bytes[at].to_u16() | (bytes[at + 1].to_u16() << 8)).to_f32() }
+
+/// Writes in `out` the row `r`.
+fn Tensor.row(t: Tensor, file: [u8], r: u64, mut out: [f32]) {
+    let size = t.row_bytes()
+    let bytes = file[t.at + r * size..t.at + (r + 1) * size]
+    match t.kind {
+        .F32 => { for i in 0..t.cols { out[i] = std.f32.from_bits(bytes[i * 4].to_u32() | (bytes[i * 4 + 1].to_u32() << 8) | (bytes[i * 4 + 2].to_u32() << 16) | (bytes[i * 4 + 3].to_u32() << 24)) } }
+        .F16 => { for i in 0..t.cols { out[i] = half(bytes, i * 2) } }
+        .Q8 => { for b in 0..t.cols / 32 {
+            let scale = std.simd.f32x8.splat(half(bytes, b * 34))
+            for k in 0..2 {
+                let (low, high) = sixteen(bytes, b * 34 + 2 + k * 16)
+                std.simd.f32x8.store_slice(low * scale, mut out, b * 32 + k * 16)
+                std.simd.f32x8.store_slice(high * scale, mut out, b * 32 + k * 16 + 8)
+            }
+        } }
+    }
+}
+
+/// Sixteen numbers of a byte each.
+@inline(always) fn sixteen(bytes: [u8], at: u64) -> (simd<f32, 8>, simd<f32, 8>) {
+    let b = std.simd.i16x16.to_array(std.simd.i16x16.widen_i8(std.simd.i8x16.load(bytes, at)))
+    (
+        std.simd.f32x8.from_array([b[0].to_f32(), b[1].to_f32(), b[2].to_f32(), b[3].to_f32(), b[4].to_f32(), b[5].to_f32(), b[6].to_f32(), b[7].to_f32()]),
+        std.simd.f32x8.from_array([b[8].to_f32(), b[9].to_f32(), b[10].to_f32(), b[11].to_f32(), b[12].to_f32(), b[13].to_f32(), b[14].to_f32(), b[15].to_f32()]),
+    )
+}
+
+/// The product of `a` with four vectors of its length that are in `x`, one every `step`.
+@inline(always) fn dot4(a: [f32], x: [f32], step: u64) -> (f32, f32, f32, f32) {
+    let n = a.len()
+    let (x0, x1, x2, x3) = (x[0..n], x[step..step + n], x[step * 2..step * 2 + n], x[step * 3..step * 3 + n])
+    let zero = std.simd.f32x8.splat(0.0)
+    let (s0, s1, s2, s3) = (zero, zero, zero, zero)
+    let i = 0u64
+    while i + 8 <= n {
+        let v = std.simd.f32x8.load_slice(a, i)
+        s0 = s0 + v * std.simd.f32x8.load_slice(x0, i)
+        s1 = s1 + v * std.simd.f32x8.load_slice(x1, i)
+        s2 = s2 + v * std.simd.f32x8.load_slice(x2, i)
+        s3 = s3 + v * std.simd.f32x8.load_slice(x3, i)
+        i += 8
+    }
+    (std.simd.f32x8.reduce_add(s0), std.simd.f32x8.reduce_add(s1), std.simd.f32x8.reduce_add(s2), std.simd.f32x8.reduce_add(s3))
+}
+
+@inline(always) fn dot(a: [f32], x: [f32]) -> f32 {
+    let n = a.len()
+    let b = x[0..n]
+    let zero = std.simd.f32x8.splat(0.0)
+    let (s0, s1) = (zero, zero)
+    let i = 0u64
+    while i + 16 <= n {
+        s0 = s0 + std.simd.f32x8.load_slice(a, i) * std.simd.f32x8.load_slice(b, i)
+        s1 = s1 + std.simd.f32x8.load_slice(a, i + 8) * std.simd.f32x8.load_slice(b, i + 8)
+        i += 16
+    }
+    while i + 8 <= n { s0 = s0 + std.simd.f32x8.load_slice(a, i) * std.simd.f32x8.load_slice(b, i); i += 8 }
+    std.simd.f32x8.reduce_add(s0 + s1)
+}
+
+/// One row of weights through the `mine` vectors that begin `from`: its number goes in the place `r` of each.
+@inline(always) fn across(w: [f32], from: [f32], step: u64, mine: u64, r: u64, rows: u64, mut part: [f32]) {
+    let i = 0u64
+    while i + 4 <= mine {
+        let (a, b, c, d) = dot4(w, from[i * step..from.len()], step)
+        part[i * rows + r] = a
+        part[(i + 1) * rows + r] = b
+        part[(i + 2) * rows + r] = c
+        part[(i + 3) * rows + r] = d
+        i += 4
+    }
+    while i < mine { part[i * rows + r] = dot(w, from[i * step..from.len()]); i += 1 }
+}
+
+/// How many numbers of a row are added up before going on to the next ones: with these, a sum of products fits in 32
+/// bits whatever they are, and what is being worked on fits in the first memory of any processor.
+const PIECE: u64 = 512
+
+/// Vectors in 16 bits, which take half the room and twice as many go at once. Each piece of each goes by its own scale;
+/// the pieces of all of them that go together are together.
+struct Packed { numbers: Vec<i16> = [], scales: Vec<f32> = [], n: u64 = 0, cols: u64 = 0 }
+
+/// The furthest that a number of a vector and one of a weight go.
+const FAR: f32 = 1023.0
+
+/// Packs `n` vectors of `cols` that are in `x`, one every `step`.
+fn Packed.fill(mut p: Packed, x: [f32], step: u64, n: u64, cols: u64) {
+    if p.numbers.len() != n * cols { p.numbers = Vec.filled(n * cols, 0i16) }
+    p.scales.clear()
+    p.n = n
+    p.cols = cols
+    let from = 0u64
+    while from < cols {
+        let size = std.num.min<u64>(PIECE, cols - from)
+        for i in 0..n {
+            let v = x[i * step + from..i * step + from + size]
+            let zero = std.simd.f32x8.splat(0.0)
+            let (high, low) = (zero, zero)
+            let k = 0u64
+            while k < size {
+                let a = std.simd.f32x8.load_slice(v, k)
+                high = std.simd.f32x8.select(a > high, a, high)
+                low = std.simd.f32x8.select(a < low, a, low)
+                k += 8
+            }
+            let most = 1.0e-20f32
+            for a in std.simd.f32x8.to_array(high) { most = std.f32.max(most, a) }
+            for a in std.simd.f32x8.to_array(low) { most = std.f32.max(most, -a) }
+            p.scales.push(most / FAR)
+            let scale = std.simd.f32x8.splat(FAR / most)
+            let to = p.numbers.items.slice_mut(from * n + i * size, from * n + (i + 1) * size)
+            k = 0
+            while k < size { std.simd.i16x8.store_slice(rounded(std.simd.f32x8.load_slice(v, k) * scale), mut to, k); k += 8 }
+        }
+        from += size
+    }
+}
+
+/// The nearest whole numbers, which have to fit in 16 bits.
+@inline(always) @overflow(wrap) fn rounded(v: simd<f32, 8>) -> simd<i16, 8> {
+    // Added to this, they are left in the last bits.
+    let b = std.simd.f32x8.to_array(v + std.simd.f32x8.splat(12582912.0))
+    std.simd.i16x8.from_array([
+        b[0].to_bits().to_u16().to_i16(), b[1].to_bits().to_u16().to_i16(), b[2].to_bits().to_u16().to_i16(), b[3].to_bits().to_u16().to_i16(),
+        b[4].to_bits().to_u16().to_i16(), b[5].to_bits().to_u16().to_i16(), b[6].to_bits().to_u16().to_i16(), b[7].to_bits().to_u16().to_i16(),
+    ])
+}
+
+/// Part of a row of weights in 16 bits, all of it at the same scale, which is what it returns.
+@inline(always) fn Tensor.row16(t: Tensor, file: [u8], r: u64, from: u64, size: u64, mut out: [i16]) -> f32 {
+    let bytes = file[t.at + r * t.row_bytes() + from / 32 * 34..t.at + r * t.row_bytes() + (from + size) / 32 * 34]
+    // They are never under nought.
+    let (most, scales) = (1.0e-20f32, [0.0f32; 16])
+    for b in 0..size / 32 {
+        let scale = half(bytes, b * 34)
+        scales[b] = scale
+        if scale > most { most = scale }
+    }
+    let share = 32767.0 / most
+    for b in 0..size / 32 {
+        let ratio = std.simd.i16x16.splat((scales[b] * share).to_i16())
+        for k in 0..2 {
+            let v = std.simd.i16x16.widen_i8(std.simd.i8x16.load(bytes, b * 34 + 2 + k * 16))
+            std.simd.i16x16.store_slice(lowered(v, ratio), mut out, b * 32 + k * 16)
+        }
+    }
+    most / 16.0
+}
+
+/// Bytes times a share of 32768, sixteen times as big: 2032 at most.
+@inline(always) @overflow(wrap) fn lowered(v: simd<i16, 16>, share: simd<i16, 16>) -> simd<i16, 16> {
+    let (a, b) = (std.simd.i16x16.to_array(v * std.simd.i16x16.splat(256)), std.simd.i16x16.to_array(share))
+    let c = std.simd.i16x16.from_array([
+        high(a[0], b[0]), high(a[1], b[1]), high(a[2], b[2]), high(a[3], b[3]), high(a[4], b[4]), high(a[5], b[5]), high(a[6], b[6]), high(a[7], b[7]),
+        high(a[8], b[8]), high(a[9], b[9]), high(a[10], b[10]), high(a[11], b[11]), high(a[12], b[12]), high(a[13], b[13]), high(a[14], b[14]), high(a[15], b[15]),
+    ])
+    (c + std.simd.i16x16.splat(4)) >> std.simd.i16x16.splat(3)
+}
+
+/// The high half of a product.
+@inline(always) @overflow(wrap) fn high(a: i16, b: i16) -> i16 { ((a.to_i32() * b.to_i32()) >> 16).to_i16() }
+
+/// The product of `a` with four vectors of its length that are one after another in `x`.
+@inline(always) @overflow(wrap) fn four(a: [i16], x: [i16]) -> simd<f32, 4> {
+    let n = a.len()
+    let (x0, x1, x2, x3) = (x[0..n], x[n..n * 2], x[n * 2..n * 3], x[n * 3..n * 4])
+    let zero = std.simd.i32x8.splat(0)
+    let (s0, s1, s2, s3) = (zero, zero, zero, zero)
+    let i = 0u64
+    while i + 16 <= n {
+        let v = std.simd.i16x16.load_slice(a, i)
+        s0 = s0 + std.simd.i16x16.madd(v, std.simd.i16x16.load_slice(x0, i))
+        s1 = s1 + std.simd.i16x16.madd(v, std.simd.i16x16.load_slice(x1, i))
+        s2 = s2 + std.simd.i16x16.madd(v, std.simd.i16x16.load_slice(x2, i))
+        s3 = s3 + std.simd.i16x16.madd(v, std.simd.i16x16.load_slice(x3, i))
+        i += 16
+    }
+    std.simd.f32x4.from_array([std.simd.i32x8.reduce_add(s0).to_f32(), std.simd.i32x8.reduce_add(s1).to_f32(), std.simd.i32x8.reduce_add(s2).to_f32(), std.simd.i32x8.reduce_add(s3).to_f32()])
+}
+
+@inline(always) @overflow(wrap) fn one(a: [i16], x: [i16]) -> f32 {
+    let b = x[0..a.len()]
+    let sum = std.simd.i32x8.splat(0)
+    let i = 0u64
+    while i + 16 <= a.len() { sum = sum + std.simd.i16x16.madd(std.simd.i16x16.load_slice(a, i), std.simd.i16x16.load_slice(b, i)); i += 16 }
+    std.simd.i32x8.reduce_add(sum).to_f32()
+}
+
+/// The rows from `first` on times what is packed. In `out`, the number of the row `r` and the vector `i` goes in
+/// `i * wide + r`.
+fn rows16(file: [u8], t: Tensor, first: u64, rows: u64, p: Packed, wide: u64, mut out: [f32]) {
+    let w: Vec<i16> = Vec.filled(PIECE, 0i16)
+    // What there is so far of a row goes together, and is put in its place at the end.
+    let fours = (p.n + 3) / 4
+    let sums: Vec<f32> = Vec.filled(rows * fours * 4, 0.0f32)
+    let (from, scales) = (0u64, 0u64)
+    while from < t.cols {
+        let size = std.num.min<u64>(PIECE, t.cols - from)
+        let x = p.numbers[from * p.n..(from + size) * p.n]
+        let scale_of = p.scales[scales..scales + p.n]
+        for r in 0..rows {
+            let scale = t.row16(file, first + r, from, size, mut w)
+            let sum = sums.items.slice_mut(r * fours * 4, (r + 1) * fours * 4)
+            let by = std.simd.f32x4.splat(scale)
+            let i = 0u64
+            while i + 4 <= p.n {
+                let s = four(w[0..size], x[i * size..(i + 4) * size]) * std.simd.f32x4.load_slice(scale_of, i) * by
+                std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(sum, i) + s, mut sum, i)
+                i += 4
+            }
+            while i < p.n { sum[i] += one(w[0..size], x[i * size..(i + 1) * size]) * scale_of[i] * scale; i += 1 }
+        }
+        from += size
+        scales += p.n
+    }
+    for i in 0..p.n {
+        for r in 0..rows { out[i * wide + r] = sums[r * fours * 4 + i] }
+    }
+}
+
+/// Each of the `n` vectors of `x`, one every `step`, times each row of `t`: `out` gets `t.rows` numbers for each.
+fn times(file: [u8], t: Tensor, x: [f32], step: u64, n: u64, mut out: [f32]) needs { std.tasks.Tasks } {
+    let rows = t.rows
+    if n < 8 {
+        // Too few vectors to share out: the rows are.
+        let each = std.num.max<u64>(rows / std.tasks.Tasks.width() + 1, 64)
+        for i in 0..n {
+            let v = x[i * step..i * step + t.cols]
+            if t.kind is .Q8 {
+                let p = Packed {}
+                p.fill(v, t.cols, 1, t.cols)
+                std.tasks.par_for_chunks_mut<f32>(mut out[i * rows..(i + 1) * rows], each, { c: u64, mut part: [f32] => rows16(file, t, c * each, part.len(), p, part.len(), mut part) })
+            } else {
+                std.tasks.par_for_chunks_mut<f32>(mut out[i * rows..(i + 1) * rows], each, { c: u64, mut part: [f32] =>
+                    let w: Vec<f32> = Vec.filled(t.cols, 0.0f32)
+                    for r in 0..part.len() {
+                        t.row(file, c * each + r, mut w)
+                        part[r] = dot(w, v)
+                    }
+                })
+            }
+        }
+        return
+    }
+    std.tasks.par_for_chunks_mut<f32>(mut out[0..n * rows], rows * TOGETHER, { c: u64, mut part: [f32] =>
+        let from = x[c * TOGETHER * step..x.len()]
+        if t.kind is .Q8 {
+            let p = Packed {}
+            p.fill(from, step, part.len() / rows, t.cols)
+            rows16(file, t, 0, rows, p, rows, mut part)
+        } else {
+            let w: Vec<f32> = Vec.filled(t.cols, 0.0f32)
+            for r in 0..rows {
+                t.row(file, r, mut w)
+                across(w, from, step, part.len() / rows, r, rows, mut part)
+            }
+        }
+    })
+}
+
+/// The same with weights that are out of the file, in rows of `cols`.
+fn times_plain(weights: [f32], cols: u64, x: [f32], step: u64, n: u64, mut out: [f32]) needs { std.tasks.Tasks } {
+    let rows = weights.len() / cols
+    std.tasks.par_for_chunks_mut<f32>(mut out[0..n * rows], rows * TOGETHER, { c: u64, mut part: [f32] =>
+        for r in 0..rows { across(weights[r * cols..(r + 1) * cols], x[c * TOGETHER * step..x.len()], step, part.len() / rows, r, rows, mut part) }
+    })
+}
+
+/// e to each of the eight, which are 87 at most. Under -87 it is as if it were that.
+@inline(always) @overflow(wrap) fn exp8(v: simd<f32, 8>) -> simd<f32, 8> {
+    let low = std.simd.f32x8.splat(-87.0)
+    let x = std.simd.f32x8.select(v > low, v, low)
+    // Added to this, a number is left rounded in the last bits.
+    let much = std.simd.f32x8.splat(12582912.0)
+    let shifted = x * std.simd.f32x8.splat(1.442_695_02) + much
+    let k = shifted - much
+    let r = (x - k * std.simd.f32x8.splat(0.693_145_751_953_125)) - k * std.simd.f32x8.splat(0.000_001_428_606_765_330_187)
+    let r2 = r * r
+    let one = std.simd.f32x8.splat(1.0)
+    let b = r * std.simd.f32x8.splat(0.166_666_67) + std.simd.f32x8.splat(0.5)
+    let c = r * std.simd.f32x8.splat(0.008_333_333_3) + std.simd.f32x8.splat(0.041_666_668)
+    let p = r2 * (r2 * c + b) + one + r
+    let s = std.simd.f32x8.to_array(shifted)
+    p * std.simd.f32x8.from_array([
+        std.f32.from_bits((s[0].to_bits() + 127) << 23), std.f32.from_bits((s[1].to_bits() + 127) << 23),
+        std.f32.from_bits((s[2].to_bits() + 127) << 23), std.f32.from_bits((s[3].to_bits() + 127) << 23),
+        std.f32.from_bits((s[4].to_bits() + 127) << 23), std.f32.from_bits((s[5].to_bits() + 127) << 23),
+        std.f32.from_bits((s[6].to_bits() + 127) << 23), std.f32.from_bits((s[7].to_bits() + 127) << 23),
+    ])
+}
+
+/// How many numbers are worth a thread of their own.
+const WORTH: u64 = 16384
+
+/// The bend of the network, GELU, on every number.
+fn bend(mut x: [f32]) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut<f32>(mut x, WORTH, { _c: u64, mut part: [f32] =>
+        let one = std.simd.f32x8.splat(1.0)
+        let (near, far) = (std.simd.f32x8.splat(-1.595_769_1), std.simd.f32x8.splat(0.044_715))
+        let top = std.simd.f32x8.splat(87.0)
+        let i = 0u64
+        while i + 8 <= part.len() {
+            let v = std.simd.f32x8.load_slice(part, i)
+            let e = near * (v + far * v * v * v)
+            std.simd.f32x8.store_slice(v / (one + exp8(std.simd.f32x8.select(e < top, e, top))), mut part, i)
+            i += 8
+        }
+    })
+}
+
+/// `a += b`, all along.
+fn add(mut a: [f32], b: [f32]) {
+    let i = 0u64
+    while i + 8 <= a.len() {
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(a, i) + std.simd.f32x8.load_slice(b, i), mut a, i)
+        i += 8
+    }
+}
+
+/// Leaves room in `v` for `n` numbers, whatever they are.
+fn fit(mut v: Vec<f32>, n: u64) {
+    if v.len() > n { v.truncate(n) }
+    if v.len() < n { v = Vec.filled(n, 0.0f32) }
+}
+
+/// Weights with what is added after them, if there is anything.
+struct Dense { w: Tensor = Tensor {}, bias: Vec<f32> = [] }
+
+fn Dense.over(d: Dense, file: [u8], x: [f32], n: u64, mut out: Vec<f32>) needs { std.tasks.Tasks } {
+    fit(mut out, n * d.w.rows)
+    times(file, d.w, x, d.w.cols, n, mut out)
+    if d.bias.len() > 0 { for i in 0..n { add(mut out.items.slice_mut(i * d.w.rows, (i + 1) * d.w.rows), d.bias) } }
+}
+
+/// Puts each vector in its place: mean nought and spread one, and then what was learnt.
+struct Norm { gain: Vec<f32> = [], bias: Vec<f32> = [] }
+
+fn Norm.over(m: Norm, x: [f32], mut out: Vec<f32>) needs { std.tasks.Tasks } {
+    let d = m.gain.len()
+    fit(mut out, x.len())
+    std.tasks.par_for_chunks_mut<f32>(mut out, d * TOGETHER, { c: u64, mut part: [f32] =>
+        for t in 0..part.len() / d {
+            let v = x[c * TOGETHER * d + t * d..c * TOGETHER * d + (t + 1) * d]
+            let zero = std.simd.f32x8.splat(0.0)
+            let (sum, squares) = (zero, zero)
+            let i = 0u64
+            while i < d { sum = sum + std.simd.f32x8.load_slice(v, i); i += 8 }
+            let mean = std.simd.f32x8.splat(std.simd.f32x8.reduce_add(sum) / d.to_f32())
+            i = 0
+            while i < d { let a = std.simd.f32x8.load_slice(v, i) - mean; squares = squares + a * a; i += 8 }
+            let scale = std.simd.f32x8.splat(1.0 / (std.simd.f32x8.reduce_add(squares) / d.to_f32() + 0.00001).sqrt())
+            i = 0
+            while i < d {
+                let a = (std.simd.f32x8.load_slice(v, i) - mean) * scale * std.simd.f32x8.load_slice(m.gain, i) + std.simd.f32x8.load_slice(m.bias, i)
+                std.simd.f32x8.store_slice(a, mut part, t * d + i)
+                i += 8
+            }
+        }
+    })
+}
+
+/// How long is the part of a vector that a head looks at: the same in every size of the model.
+const HEAD: u64 = 64
+
+/// What is known of each moment, for the heads to look for: the parts of a head are together, `room` moments for each.
+struct Known { keys: Vec<f32> = [], values: Vec<f32> = [], room: u64 = 0 }
+
+fn Known.new(room: u64, d: u64) -> Known { Known { keys: Vec.filled(room * d, 0.0f32), values: Vec.filled(room * d, 0.0f32), room } }
+
+/// Leaves the `n` vectors of `x` in `to`, from the moment `at` on.
+fn spread(x: [f32], n: u64, d: u64, room: u64, at: u64, mut to: [f32]) {
+    for h in 0..d / HEAD {
+        for t in 0..n {
+            let (a, b) = ((h * room + at + t) * HEAD, t * d + h * HEAD)
+            let i = 0u64
+            while i < HEAD { std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(x, b + i), mut to, a + i); i += 8 }
+        }
+    }
+}
+
+/// What each of the `n` vectors of `q` takes from what is known: from its first `seen` moments, and one more for each
+/// vector if they come `in_turn`.
+fn attend(q: [f32], n: u64, d: u64, known: Known, seen: u64, in_turn: bool, mut out: Vec<f32>) needs { std.tasks.Tasks } {
+    fit(mut out, n * d)
+    // Shared out by vectors or, with few, by heads: a chunk is a head of some of the vectors.
+    let heads = d / HEAD
+    let each = std.num.max<u64>(n / 64, 1)
+    std.tasks.par_for_chunks_mut<f32>(mut out, d * each, { c: u64, mut part: [f32] =>
+        let scores: Vec<f32> = Vec.filled((seen + n + 7) / 8 * 8, 0.0f32)
+        for t in 0..part.len() / d {
+            let at = c * each + t
+            let m = if in_turn { seen + at + 1 } else { seen }
+            for h in 0..heads {
+                let mine = q[at * d + h * HEAD..at * d + (h + 1) * HEAD]
+                let keys = known.keys[h * known.room * HEAD..(h + 1) * known.room * HEAD]
+                let values = known.values[h * known.room * HEAD..(h + 1) * known.room * HEAD]
+                let best = -1.0e30f32
+                let j = 0u64
+                while j + 4 <= m {
+                    let (a, b, e, f) = dot4(mine, keys[j * HEAD..keys.len()], HEAD)
+                    scores[j] = a * 0.125
+                    scores[j + 1] = b * 0.125
+                    scores[j + 2] = e * 0.125
+                    scores[j + 3] = f * 0.125
+                    j += 4
+                }
+                while j < m { scores[j] = dot(mine, keys[j * HEAD..(j + 1) * HEAD]) * 0.125; j += 1 }
+                for s in scores[0..m] { best = std.f32.max(best, s) }
+                // What is past the last one weighs nothing.
+                while j < scores.len() { scores[j] = -1.0e30; j += 1 }
+                let top = std.simd.f32x8.splat(best)
+                let sum = std.simd.f32x8.splat(0.0)
+                j = 0
+                while j < m {
+                    let e = exp8(std.simd.f32x8.load_slice(scores, j) - top)
+                    std.simd.f32x8.store_slice(e, mut scores, j)
+                    sum = sum + e
+                    j += 8
+                }
+                gather(scores[0..m], 1.0 / std.simd.f32x8.reduce_add(sum), values, mut part[t * d + h * HEAD..t * d + (h + 1) * HEAD])
+            }
+        }
+    })
+}
+
+/// The sum of the `values`, each as many times as its weight says.
+@inline(always) fn gather(weights: [f32], scale: f32, values: [f32], mut out: [f32]) {
+    let zero = std.simd.f32x8.splat(0.0)
+    // Half a head at a time: those sums fit in the registers of any processor.
+    for half in 0..2 {
+        let from = half * 32
+        let (a, b, c, d) = (zero, zero, zero, zero)
+        for j in 0..weights.len() {
+            let w = std.simd.f32x8.splat(weights[j])
+            let v = values[j * HEAD + from..j * HEAD + from + 32]
+            a = a + w * std.simd.f32x8.load_slice(v, 0)
+            b = b + w * std.simd.f32x8.load_slice(v, 8)
+            c = c + w * std.simd.f32x8.load_slice(v, 16)
+            d = d + w * std.simd.f32x8.load_slice(v, 24)
+        }
+        let s = std.simd.f32x8.splat(scale)
+        std.simd.f32x8.store_slice(a * s, mut out, from)
+        std.simd.f32x8.store_slice(b * s, mut out, from + 8)
+        std.simd.f32x8.store_slice(c * s, mut out, from + 16)
+        std.simd.f32x8.store_slice(d * s, mut out, from + 24)
+    }
+}

@@ -1,0 +1,197 @@
+/// Writing down what is said while it is being said: what is sound and what is silence, where each phrase ends, and the
+/// text there is so far.
+///
+/// ```blood
+/// let d = speech.Dictation.new(speech.Options { language: .Some("es") })
+/// loop {
+///     let n = mic.Mic.read(mut m, mut heard, 100)?
+///     d.listen(heard[..n])
+///     if d.next() is .Some(p) {
+///         // This takes a while: what is said meanwhile is not lost.
+///         let h = model.hear_while(p.sound, p.options) { => d.listen(heard[..mic.Mic.read(mut m, mut heard, 50)?]) }
+///         d.wrote(p, h)
+///         // d.text() is all that has been said
+///     }
+/// }
+/// ```
+namespace speech
+
+/// The sound is judged by bits of 20 thousandths of a second.
+const BIT: u64 = 320
+const A_SECOND: u64 = 50
+
+/// What is being said, from when it begins until it stops.
+pub struct Dictation {
+    priv options: Options
+    /// The sound of the phrase in course or, if nobody is speaking, the last moment: how a word begins is hardly heard.
+    priv sound: Vec<f32>
+    /// How loud is what is not speech, and how each bit of `sound` is: whether there is somebody speaking.
+    priv noise: f32
+    priv loud: Vec<f32>
+    priv voice: Vec<bool>
+    /// What does not get to a bit yet.
+    priv rest: Vec<f32>
+    priv speaking: bool
+    /// How much of the phrase had been said the last time that it was written down.
+    priv written: u64
+    priv settled: str
+    priv current: str
+}
+
+/// A piece of sound to be written down.
+pub struct Piece {
+    pub sound: Vec<f32>
+    pub options: Options
+    /// Whether the phrase ends here.
+    priv ends: bool
+    /// Up to which bit it goes.
+    priv to: u64
+}
+
+pub fn Dictation.new(options: Options) -> Dictation {
+    Dictation { options: options.clone(), sound: [], noise: 0.005, loud: [], voice: [], rest: [], speaking: false, written: 0, settled: "", current: "" }
+}
+
+/// All that has been said so far. The end of it can still change, while its phrase does not end.
+pub fn Dictation.text(d: Dictation) -> str { joined(d.settled, d.current) }
+
+/// What will not change any more.
+pub fn Dictation.settled(d: Dictation) -> str { d.settled.clone() }
+
+/// Whether somebody is speaking.
+pub fn Dictation.speaking(d: Dictation) -> bool { d.speaking }
+
+fn joined(a: str, b: str) -> str { if a.is_empty() || b.is_empty() { "${a}${b}" } else { "${a} ${b}" } }
+
+/// Hears some more: `RATE` samples a second, of one channel.
+pub fn Dictation.listen(mut d: Dictation, sound: [i16]) {
+    for x in sound {
+        d.rest.push(x.to_f32() / 32768.0)
+        if d.rest.len() == BIT { let bit = std.mem.take(mut d.rest); d.bit(bit) }
+    }
+}
+
+fn Dictation.bit(mut d: Dictation, bit: Vec<f32>) {
+    // How loud it is around its own mean, that in some microphones is not nought.
+    let (sum, squares) = (0.0f32, 0.0f32)
+    for x in bit { sum += x; squares += x * x }
+    let mean = sum / BIT.to_f32()
+    let loud = std.f32.max(squares / BIT.to_f32() - mean * mean, 0.0).sqrt()
+    // The noise is the least that there is. It goes up slowly, in case there is more than before.
+    d.noise = if loud < d.noise { std.f32.max(loud, 0.0002) } else { d.noise * 1.003 }
+    let voice = loud > std.f32.max(d.noise * 3.0, 0.0015)
+    for x in bit { d.sound.push(x) }
+    d.voice.push(voice)
+    d.loud.push(loud)
+    if voice && d.steady() {
+        // It was a fan, or a hum: from now on it is the noise that there is.
+        d.noise = loud
+        let n = d.voice.len()
+        for i in n - STEADY..n { d.voice[i] = false }
+    }
+    if d.speaking { return }
+    // It begins when there is voice in most of a tenth of a second: a click is less than that.
+    let n = d.voice.len()
+    let near = 0u64
+    for i in n - std.num.min<u64>(n, 6)..n { if d.voice[i] { near += 1 } }
+    if near >= 4 { d.speaking = true; d.written = 0; return }
+    if n > 20 { d.drop(n - 20) }
+}
+
+/// How many bits of the same loudness are not a voice: that of one goes up and down with each syllable.
+const STEADY: u64 = 75
+
+fn Dictation.steady(d: Dictation) -> bool {
+    let n = d.loud.len()
+    if n < STEADY { return false }
+    let (least, most) = (1.0e30f32, 0.0f32)
+    for x in d.loud[n - STEADY..n] { least = std.f32.min(least, x); most = std.f32.max(most, x) }
+    most < least * 1.8
+}
+
+/// Forgets the first `n` bits.
+fn Dictation.drop(mut d: Dictation, n: u64) {
+    d.sound = d.sound[n * BIT..d.sound.len()].to_vec()
+    d.voice = d.voice[n..d.voice.len()].to_vec()
+    d.loud = d.loud[n..d.loud.len()].to_vec()
+}
+
+/// How long it has been quiet, in bits.
+fn Dictation.quiet(d: Dictation) -> u64 {
+    let n = 0u64
+    while n < d.voice.len() && !d.voice[d.voice.len() - 1 - n] { n += 1 }
+    n
+}
+
+/// What there is to write down now, if there is anything new. What comes of it goes to `wrote`; until then, no other is
+/// to be asked for.
+pub fn Dictation.next(mut d: Dictation) -> Option<Piece> { d.piece(false) }
+
+/// What is left to write down when nobody is going to speak any more.
+pub fn Dictation.last(mut d: Dictation) -> Option<Piece> { d.piece(true) }
+
+fn Dictation.piece(mut d: Dictation, over: bool) -> Option<Piece> {
+    if !d.speaking { return .None }
+    let (n, quiet) = (d.voice.len(), d.quiet())
+    let said = n - quiet
+    // A phrase ends when it is quiet for a while. If it goes on and on, with any pause, and in the end without one.
+    let ends = over || quiet >= A_SECOND * 7 / 10 || (n > A_SECOND * 18 && quiet >= A_SECOND / 5) || n >= A_SECOND * 27
+    if ends && d.written >= said {
+        // It was already all there.
+        d.settle(n)
+        return .None
+    }
+    if !ends && (said < d.written + A_SECOND / 2 || n < A_SECOND) { return .None }
+    // Without pause, better where it was the least loud than in the middle of a word.
+    let to = if ends && quiet == 0 && !over { d.softest(n - A_SECOND * 4) } else { n }
+    let options = Options { before: joined(d.options.before, tail(d.settled)), language: d.options.language.clone(), least: d.options.least }
+    .Some(Piece { sound: d.sound[0..to * BIT].to_vec(), options, ends, to })
+}
+
+/// The least loud bit from `from` on.
+fn Dictation.softest(d: Dictation, from: u64) -> u64 {
+    let (best, least) = (d.voice.len(), 1.0e30f32)
+    for i in from..d.loud.len() { if d.loud[i] < least { least = d.loud[i]; best = i } }
+    best
+}
+
+/// The end of what is settled: what is about to be said has to do with it.
+fn tail(text: str) -> str {
+    let at = if text.len() > 200 { text.len() - 200 } else { 0u64 }
+    // From where a word begins.
+    if at > 0 { while at < text.len() && text.byte(at) != 32 { at += 1 } }
+    text[at..text.len()].trim()
+}
+
+/// Takes note of what was heard in a piece.
+pub fn Dictation.wrote(mut d: Dictation, p: Piece, heard: Heard) {
+    // What nobody said is left as if there were nothing. What is halfway and not clear is left for the next time.
+    if nobody(heard) { d.current = "" } else if p.ends || heard.sure > 0.5 { d.current = heard.text.clone() }
+    d.written = p.to
+    if p.ends { d.settle(p.to) }
+}
+
+/// The phrase ends in the bit `to`: from there on it is another.
+fn Dictation.settle(mut d: Dictation, to: u64) {
+    d.settled = joined(d.settled, d.current)
+    d.current = ""
+    // How the next one begins may be in the silence that ends this one.
+    let n = d.voice.len()
+    let more = d.voice[to..n].any({ v => v })
+    d.drop(if more { to } else { n - std.num.min<u64>(n, 10) })
+    d.speaking = more
+    d.written = 0
+}
+
+/// What the model writes when there is only noise: it learnt with videos.
+const NOBODY: str = "adiós|gracias|gracias por ver el video|gracias por ver|suscríbete al canal|suscríbete|thanks for watching|thank you for watching|thank you|you|bye"
+
+/// Whether the text is not of anybody's: the model doubts that somebody was speaking, or it is one of those that it makes
+/// up. With a voice, `silence` is next to nought, and a tenth or two in what is as short as a "yes".
+fn nobody(h: Heard) -> bool {
+    if h.sure < 0.12 || h.silence > 0.35 { return true }
+    let text = h.text.lower()
+    if text.contains("amara.org") || text.contains("subtítulos por") || text.contains("subtítulos realizados") { return true }
+    let plain = std.text.trim_matches(text, ".,!¡?¿ ")
+    plain.is_empty() || (h.silence > 0.15 && (h.sure < 0.3 || NOBODY.split("|").any({ x => x == plain })))
+}

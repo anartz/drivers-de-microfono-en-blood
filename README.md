@@ -12,6 +12,9 @@ que instalar y sin otros paquetes.
 Da muestras de 16 bits, un canal, a 16 000 por segundo si no se pide otra cosa: lo que esperan los programas que pasan
 de voz a texto. El sistema convierte lo que haga falta.
 
+En la carpeta [`speech`](speech) hay otro paquete, aparte: [lo que se dice, en texto](#de-voz-a-texto), también en Blood
+y sin salir del ordenador. Quien solo quiera el micrófono no se lo lleva.
+
 ## Usarlo
 
 ```sh
@@ -76,6 +79,50 @@ test "se oye lo que se dice" {
 
 `mic.Fake.unplug()` lo desenchufa.
 
+## De voz a texto
+
+`speech` escribe lo que se va diciendo con [Whisper](https://github.com/openai/whisper), el modelo abierto de OpenAI, que
+sabe español y otros 98 idiomas. No sale nada a internet, y no lleva dentro ni C ni otros paquetes. No necesita `mic`:
+le vale cualquier sonido de 16 000 muestras por segundo.
+
+```sh
+blood pkg add https://github.com/anartz/drivers-de-microfono-en-blood.git --branch main --path speech --name speech --caps .Fs
+```
+
+```blood
+let model = speech.Model.open("ggml-small-q8_0.bin")?
+defer speech.Model.close(move model)
+
+// Un sonido entero:
+let heard = model.hear(sound, speech.Options { language: .Some("es") })
+// heard.text
+
+// O lo que se está diciendo ahora mismo:
+let d = speech.Dictation.new(speech.Options { language: .Some("es") })
+d.listen(heard[..n])
+if d.next() is .Some(p) { d.wrote(p, model.hear(p.sound, p.options)) }
+// d.text() crece mientras se habla, y se corrige sola hasta que la frase acaba
+```
+
+[`dictate`](dictate/main.blood) es un dictado entero, con el micrófono: escucha y escribe a la vez, sin perder lo que se
+dice mientras piensa. Se prueba con `blood run dictate.main --release -- ggml-small-q8_0.bin es`.
+
+El modelo es un archivo aparte, que hay que bajar: los de whisper.cpp que saben varios idiomas, enteros (`f16`) o
+comprimidos a un byte (`q8_0`), de <https://huggingface.co/ggerganov/whisper.cpp>.
+
+| Modelo | Ocupa | Una frase de 4 s | Palabras mal, de 210 |
+| --- | --- | --- | --- |
+| `ggml-base-q8_0.bin` | 82 MB | 0,6 s | 27 |
+| `ggml-small-q8_0.bin` | 264 MB | 1,9 s | 25 |
+
+Medido en un procesador de cuatro núcleos a 2,6 GHz con 16 frases en español sobre programación, leídas por dos voces
+de ordenador. Son voces difíciles, así que sirve para comparar y no dice cuánto falla con una persona. Con unas palabras
+de las que se suelen decir en `Options.before` bajan los fallos: a 19 y 18 en esa misma prueba.
+
+- Con ruido y sin nadie hablando, Whisper se inventa frases: `Dictation` las reconoce y no las escribe.
+- El archivo se usa donde está, sin copiarlo: el sistema trae cada trozo cuando hace falta.
+- Va en cualquier procesador de 64 bits, y más deprisa con AVX2.
+
 ## Qué se ha probado
 
 El 29 de diciembre de 2026, con un tono de 440 Hz por un micrófono virtual, y con lo grabado medido:
@@ -88,6 +135,9 @@ El 29 de diciembre de 2026, con un tono de 440 Hz por un micrófono virtual, y c
 
 En los tres: grabar, no leer durante cuatro segundos sin perder nada, y abrir y cerrar 60 veces. Sin probar: una voz por
 un micrófono físico, el aviso de permiso de macOS y un Mac que se queda sin ningún micrófono.
+
+`speech`, en Linux: con frases en español por un micrófono virtual, y con ruido, teclas y un zumbido. Los modelos eran los
+mismos pesos, convertidos aquí a ese formato: falta probar el archivo tal como se baja.
 
 ## Licencia
 

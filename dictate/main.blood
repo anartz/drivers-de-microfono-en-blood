@@ -1,0 +1,46 @@
+/// Writes in the terminal what is said to the microphone, as it is being said: `dictate MODEL [LANGUAGE]`.
+namespace dictate
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, mic.System } {
+        let args = std.os.args()
+        if args.len() == 0 { std.sys.Stdio.eprintln("dictate MODEL [LANGUAGE]"); return 2 }
+        let model = speech.Model.open(args[0]) catch {
+            speech.Error.File(_) => { std.sys.Stdio.eprintln("dictate: cannot read ${args[0]}"); return 1 }
+            speech.Error.Damaged => { std.sys.Stdio.eprintln("dictate: ${args[0]} is not a model, or it is cut short"); return 1 }
+            speech.Error.Unknown => { std.sys.Stdio.eprintln("dictate: ${args[0]} is of a kind that is not known"); return 1 }
+        }
+        defer speech.Model.close(move model)
+        let language: Option<str> = if args.len() > 1 { .Some(args[1].clone()) } else { .None }
+        write(model, speech.Options { language }) catch { e => { std.sys.Stdio.eprintln("dictate: $e"); return 1 } }
+        0
+    }
+}
+
+fn write(model: speech.Model, options: speech.Options) needs { mic.Mic, std.tasks.Tasks, std.sys.Stdio } fails { mic.Error } {
+    let m = mic.Mic.open(mic.Options { app: "Blood dictation" })?
+    defer mic.Mic.close(move m)
+    let d = speech.Dictation.new(options)
+    let shown = ""
+    loop {
+        listen(mut m, mut d)?
+        if d.next() is .Some(p) {
+            let lost: Option<mic.Error> = .None
+            let heard = model.hear_while(p.sound, p.options) { => listen(mut m, mut d) catch { e => { lost = .Some(e) } } }
+            if lost is .Some(e) { fail e }
+            d.wrote(p, heard)
+        }
+        let text = d.text()
+        if text != shown {
+            std.sys.Stdio.eprintln(text)
+            shown = text
+        }
+    }
+}
+
+/// Hears what has been said since the last time.
+fn listen(mut m: mic.Line, mut d: speech.Dictation) needs { mic.Mic } fails { mic.Error } {
+    let part = Vec.filled<i16>(1600, 0)
+    let n = mic.Mic.read(mut m, mut part, 50)?
+    d.listen(part[..n])
+}

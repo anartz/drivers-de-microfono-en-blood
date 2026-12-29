@@ -1,0 +1,255 @@
+/// From what is heard to what is written: the two halves of the network, and choosing word after word.
+namespace speech
+
+/// The languages, in the order of the model.
+const LANGUAGES: str = "en zh de es ru ko fr ja pt tr pl ca nl ar sv it id hi fi vi he uk el ms cs ro da hu ta no th ur hr bg lt la mi ml cy sk te fa lv bn sr az sl kn et mk br eu is hy ne mn bs kk sq sw gl mr pa si km sn yo so af oc ka be tg sd gu am yi lo uz fo ht ps tk nn mt sa lb my bo tl mg as tt haw ln ha ba jw su yue"
+
+/// How it is heard.
+pub struct Options {
+    /// The language it is spoken in, as in `es`. If it is not said, the model finds out.
+    pub language: Option<str> = .None
+    /// How many seconds it listens to at least, up to 30. The model learnt with 30, and the fewer there are the less
+    /// it takes and the more it gets wrong.
+    pub least: f32 = 10.0
+    /// What was said before this, or words that are likely to come up: it helps to tell which one it was. Only the end
+    /// counts, some hundred words.
+    pub before: str = ""
+}
+
+/// What was heard.
+@derive(Show)
+pub struct Heard {
+    pub text: str
+    /// How sure it is of what it wrote, from 0 to 1.
+    pub sure: f32
+    /// How likely it is that nobody was speaking, from 0 to 1.
+    pub silence: f32
+    /// The language that it was taken for.
+    pub language: str
+}
+
+/// What a half of the network goes over again and again, so as not to ask for room each time.
+struct Desk { a: Vec<f32> = [], b: Vec<f32> = [], c: Vec<f32> = [], e: Vec<f32> = [] }
+
+/// Adds to `x` what each of its vectors thinks of itself.
+fn Block.think(b: Block, file: [u8], mut x: Vec<f32>, n: u64, mut desk: Desk) needs { std.tasks.Tasks } {
+    b.think_norm.over(x, mut desk.a)
+    b.widen.over(file, desk.a, n, mut desk.b)
+    bend(mut desk.b)
+    b.narrow.over(file, desk.b, n, mut desk.a)
+    add(mut x, desk.a)
+}
+
+/// What there is to know in `x` for this look, left in `known` from the moment `at` on.
+fn Look.learn(l: Look, file: [u8], x: [f32], n: u64, mut known: Known, at: u64, mut desk: Desk) needs { std.tasks.Tasks } {
+    let d = l.query.w.rows
+    l.key.over(file, x, n, mut desk.b)
+    spread(desk.b, n, d, known.room, at, mut known.keys)
+    l.value.over(file, x, n, mut desk.b)
+    spread(desk.b, n, d, known.room, at, mut known.values)
+}
+
+/// Hears `sound`: what is left is a vector for each of the `moments`.
+fn Net.listen(m: Net, file: [u8], sound: [f32], moments: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let d = m.d
+    let frames = moments * 2
+    let heard = pitches(m.waves, m.filters, sound, frames)
+    // Each number comes from three moments in a row, with nothing before the first nor after the last.
+    let padded: Vec<f32> = Vec.filled((frames + 2) * std.num.max<u64>(m.pitches, d), 0.0f32)
+    let _ = std.slice.copy_from<f32>(mut padded.items.slice_mut(m.pitches, m.pitches + heard.len()), heard)
+    let x: Vec<f32> = Vec.filled(frames * d, 0.0f32)
+    times_plain(m.first, m.pitches * 3, padded, m.pitches, frames, mut x)
+    for t in 0..frames { add(mut x.items.slice_mut(t * d, (t + 1) * d), m.first_bias) }
+    bend(mut x)
+    padded.clear()
+    fit(mut padded, (frames + 2) * d)
+    let _ = std.slice.copy_from<f32>(mut padded.items.slice_mut(d, d + x.len()), x)
+    fit(mut x, moments * d)
+    // From here on, one of each two.
+    times_plain(m.second, d * 3, padded, d * 2, moments, mut x)
+    for t in 0..moments { add(mut x.items.slice_mut(t * d, (t + 1) * d), m.second_bias) }
+    bend(mut x)
+    add(mut x, m.hear_at[0..moments * d])
+    let desk = Desk {}
+    let known = Known.new(moments, d)
+    for b in m.hearing {
+        b.look_norm.over(x, mut desk.a)
+        b.look.learn(file, desk.a, moments, mut known, 0, mut desk)
+        b.look.query.over(file, desk.a, moments, mut desk.b)
+        attend(desk.b, moments, d, known, moments, false, mut desk.c)
+        b.look.out.over(file, desk.c, moments, mut desk.a)
+        add(mut x, desk.a)
+        b.think(file, mut x, moments, mut desk)
+    }
+    m.hear_norm.over(x, mut desk.a)
+    std.mem.take(mut desk.a)
+}
+
+/// What is being written, with what it has to remember.
+struct Pen {
+    /// How many pieces there are already.
+    at: u64 = 0
+    /// Of what is written and of what was heard, for each step of the network.
+    own: Vec<Known> = []
+    heard: Vec<Known> = []
+    moments: u64 = 0
+    desk: Desk = Desk {}
+    /// How likely each piece is to go next, without being put to scale.
+    next: Vec<f32> = []
+}
+
+fn Net.pen(m: Net, file: [u8], heard: [f32], moments: u64, most: u64) -> Pen needs { std.tasks.Tasks } {
+    let p = Pen { moments }
+    for b in m.writing {
+        let k = Known.new(moments, m.d)
+        b.heard.learn(file, heard, moments, mut k, 0, mut p.desk)
+        p.heard.push(move k)
+        p.own.push(Known.new(most, m.d))
+    }
+    p
+}
+
+/// Writes these pieces and leaves in `next` what could follow.
+fn Net.write(m: Net, file: [u8], mut p: Pen, pieces: [u64]) needs { std.tasks.Tasks } {
+    let (d, n) = (m.d, pieces.len())
+    let x: Vec<f32> = Vec.filled(n * d, 0.0f32)
+    for i in 0..n {
+        m.words.row(file, pieces[i], mut x.items.slice_mut(i * d, (i + 1) * d))
+        add(mut x.items.slice_mut(i * d, (i + 1) * d), m.write_at[(p.at + i) * d..(p.at + i + 1) * d])
+    }
+    for i in 0..m.writing.len() {
+        let b = m.writing[i]
+        b.look_norm.over(x, mut p.desk.a)
+        b.look.learn(file, p.desk.a, n, mut p.own[i], p.at, mut p.desk)
+        b.look.query.over(file, p.desk.a, n, mut p.desk.b)
+        attend(p.desk.b, n, d, p.own[i], p.at, true, mut p.desk.c)
+        b.look.out.over(file, p.desk.c, n, mut p.desk.a)
+        add(mut x, p.desk.a)
+        b.heard_norm.over(x, mut p.desk.a)
+        b.heard.query.over(file, p.desk.a, n, mut p.desk.b)
+        attend(p.desk.b, n, d, p.heard[i], p.moments, false, mut p.desk.c)
+        b.heard.out.over(file, p.desk.c, n, mut p.desk.a)
+        add(mut x, p.desk.a)
+        b.think(file, mut x, n, mut p.desk)
+    }
+    p.at += n
+    m.write_norm.over(x[(n - 1) * d..n * d], mut p.desk.a)
+    fit(mut p.next, m.words.rows)
+    times(file, m.words, p.desk.a, d, 1, mut p.next)
+}
+
+/// The piece that is most likely to follow, of those from `from` to `to`.
+fn Pen.best(p: Pen, from: u64, to: u64) -> u64 {
+    let best = from
+    for i in from..to { if p.next[i] > p.next[best] { best = i } }
+    best
+}
+
+/// How likely the piece `i` is, among all: its logarithm.
+fn Pen.chance(p: Pen, i: u64) -> f32 {
+    let top = p.next[p.best(0, p.next.len())]
+    let sum = 0.0f32
+    for v in p.next { if v > top - 30.0 { sum += std.f32.exp(v - top) } }
+    p.next[i] - top - std.f32.ln(sum)
+}
+
+/// The pieces that `text` is made of, the longest that fits each time.
+fn Net.cut(m: Net, file: [u8], text: str) -> Vec<u64> {
+    let (bytes, out): (Vec<u8>, Vec<u64>) = (std.bytes.of_str(text), [])
+    let at = 0u64
+    while at < bytes.len() {
+        let (best, long) = (0u64, 0u64)
+        for i in 0..std.num.min<u64>(m.pieces.len(), m.end) {
+            let (from, size) = m.pieces[i]
+            if size > long && size <= bytes.len() - at && file[from] == bytes[at] && file[from..from + size] == bytes[at..at + size] { best = i; long = size }
+        }
+        // Each byte is a piece.
+        if long == 0 { at += 1 } else { out.push(best); at += long }
+    }
+    out
+}
+
+/// Whether what has been written goes round and round: the same, three times or more, at the end.
+fn stuck(pieces: Vec<u64>) -> Option<u64> {
+    let n = pieces.len()
+    for size in 1..n / 3 + 1 {
+        // A word can be said three times. A letter, some more.
+        let times = if size < 4 { 6u64 } else { 3u64 }
+        if size * times > n { continue }
+        let same = true
+        for i in n - size * (times - 1)..n { if pieces[i] != pieces[i - size] { same = false; break } }
+        if same { return .Some(n - size * (times - 1)) }
+    }
+    .None
+}
+
+/// What is said in `sound`, which is `RATE` numbers a second from -1 to 1. Only the first half a minute is heard.
+pub fn Model.hear(m: Model, sound: [f32], options: Options) -> Heard needs { std.tasks.Tasks } { m.net.hear(m.map.view_of(), sound, options) }
+
+/// The same, but `meanwhile` is called over and over until it is done, for what cannot wait: to go on listening, or to see
+/// whether there is something else to do. It has to take a moment each time, some hundredths of a second.
+@inline pub fn Model.hear_while(m: Model, sound: [f32], options: Options, meanwhile: () -> ()) -> Heard needs { std.tasks.Tasks } {
+    let file = m.map.view_of()
+    hear_while(m.net, file, sound, options) { => meanwhile() }
+}
+
+@inline fn hear_while(net: Net, file: [u8], sound: [f32], options: Options, meanwhile: () -> ()) -> Heard needs { std.tasks.Tasks } {
+    scope {
+        let t = fork { net.hear(file, sound, options) }
+        while !std.tasks.Task.is_finished(t) { meanwhile() }
+        std.tasks.Task.join_ok(move t)
+    }
+}
+
+fn Net.hear(net: Net, file: [u8], sound: [f32], options: Options) -> Heard needs { std.tasks.Tasks } {
+    let long = std.num.min<u64>(sound.len(), 30 * RATE.to_u64())
+    let least = (std.f32.clamp(options.least, 1.0, 30.0) * 50.0).to_u64()
+    // Always some silence at the end: without it, the model does not know that it is over.
+    let moments = std.num.min<u64>(std.num.max<u64>(least, long / 320 + 50) / 8 * 8, net.moments)
+    let heard = net.listen(file, sound[0..long], moments)
+    // Nobody says more than some ten pieces a second.
+    let most = std.num.min<u64>(16 + long * 12 / RATE.to_u64(), net.room - 8)
+    // As much as the model learnt with: half of what it can write.
+    let before = if options.before.trim().is_empty() { [] } else { net.cut(file, " ${options.before.trim()}") }
+    let spare = std.num.min<u64>(before.len(), net.room / 2 - 1)
+    let most = std.num.min<u64>(most, net.room - spare - 8)
+    let p = net.pen(file, heard, moments, most + spare + 8)
+    // The orders go after the end of the text: to begin, the languages, to write what is said, and without times.
+    let (begin, orders) = (net.end + 1, net.end + 2 + net.languages)
+    let names = LANGUAGES.split(" ")
+    let language: Option<u64> = .None
+    if options.language is .Some(l) { for i in 0..std.num.min<u64>(names.len(), net.languages) { if names[i] == l { language = .Some(i) } } }
+    if spare > 0 {
+        let first: Vec<u64> = [orders + 3]
+        for i in before[before.len() - spare..before.len()] { first.push(i) }
+        net.write(file, mut p, first)
+    }
+    net.write(file, mut p, [begin])
+    let silence = std.f32.exp(p.chance(orders + 4))
+    let spoken = language ?? (p.best(begin + 1, orders) - begin - 1)
+    net.write(file, mut p, [begin + 1 + spoken, orders + 1, orders + 5])
+    let written: Vec<u64> = []
+    let sum = 0.0f32
+    while written.len() < most {
+        for i in net.unsaid { p.next[i] = -1.0e30 }
+        if written.is_empty() {
+            // Something has to be said, and not a space.
+            p.next[net.end] = -1.0e30
+            p.next[220] = -1.0e30
+        }
+        let piece = p.best(0, net.end + 1)
+        sum += p.chance(piece)
+        if piece == net.end { break }
+        written.push(piece)
+        if stuck(written) is .Some(n) { written.truncate(n); break }
+        net.write(file, mut p, [piece])
+    }
+    let bytes = std.bytes.Bytes.new()
+    for i in written { if i < net.pieces.len() { let (at, size) = net.pieces[i]; bytes.push_bytes(file[at..at + size]) } }
+    Heard {
+        text: std.text.from_utf8_lossy(bytes.view_of()).trim()
+        sure: std.f32.exp(sum / (written.len() + 1).to_f32())
+        silence
+        language: if spoken < names.len() { names[spoken].clone() } else { "" }
+    }
+}

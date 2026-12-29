@@ -1,0 +1,234 @@
+/// The file of the model: what it holds, and where. It is the one of whisper.cpp, for any of the sizes that know several
+/// languages, whole (`f16`) or with its numbers in a byte (`q8_0`). It is not read whole: the system brings each piece
+/// as it is used, and may let go of it.
+namespace speech
+
+/// Why there is no model.
+pub enum Error {
+    /// The file cannot be read.
+    File(std.sys.IoError)
+    /// It is not a model of this kind, or it is cut short.
+    Damaged
+    /// It is a model, but not one that this knows: it only has English, or its numbers are written another way.
+    Unknown
+}
+
+/// What pays attention to something: what it looks for, where, what it takes from there and what it makes of it.
+struct Look { query: Dense = Dense {}, key: Dense = Dense {}, value: Dense = Dense {}, out: Dense = Dense {} }
+
+/// A step of the network. Only those that write look at what was heard.
+struct Block {
+    look_norm: Norm = Norm {}
+    look: Look = Look {}
+    heard_norm: Norm = Norm {}
+    heard: Look = Look {}
+    think_norm: Norm = Norm {}
+    widen: Dense = Dense {}
+    narrow: Dense = Dense {}
+}
+
+/// A model that is open. It is given back with `close`.
+pub linear struct Model { priv map: std.ReadMap, priv net: Net }
+
+/// What of the model is out of the file: how it is made, where its weights are and those that there are few of.
+struct Net {
+    /// How long its vectors are, how many moments it can hear at once, 50 a second, and how much it can write.
+    d: u64
+    moments: u64
+    room: u64
+    waves: Vec<f32>
+    filters: Vec<f32>
+    pitches: u64
+    first: Vec<f32>
+    first_bias: Vec<f32>
+    second: Vec<f32>
+    second_bias: Vec<f32>
+    hear_at: Vec<f32>
+    hearing: Vec<Block>
+    hear_norm: Norm
+    words: Tensor
+    write_at: Vec<f32>
+    writing: Vec<Block>
+    write_norm: Norm
+    /// Where the text of each piece of word is in the file, and how long it is.
+    pieces: Vec<(u64, u64)>
+    /// The first piece that is an order and not text, and how many languages there are.
+    end: u64
+    languages: u64
+    /// Pieces that are not to be written: signs of music, and those that go with who speaks.
+    unsaid: Vec<u64>
+}
+
+/// Reads the file in order.
+@derive(Copy) struct Reader { at: u64 = 0, short: bool = false }
+
+fn Reader.u32(mut r: Reader, file: [u8]) -> u64 {
+    if r.at + 4 > file.len() { r.short = true; return 0 }
+    let n = file[r.at].to_u64() | (file[r.at + 1].to_u64() << 8) | (file[r.at + 2].to_u64() << 16) | (file[r.at + 3].to_u64() << 24)
+    r.at += 4
+    n
+}
+
+fn Reader.skip(mut r: Reader, file: [u8], n: u64) -> u64 {
+    let at = r.at
+    if n > file.len() - at { r.short = true } else { r.at += n }
+    at
+}
+
+/// The tensors by their names, and whether one that was asked for was not there or was not as it should.
+struct Shelf { all: Map<str, Tensor> = Map.new(), wrong: bool = false }
+
+fn Shelf.take(mut s: Shelf, name: str, rows: u64, cols: u64) -> Tensor {
+    if s.all.lookup(name) is .Some(t) { if t.rows == rows && t.cols == cols { return t } }
+    s.wrong = true
+    Tensor {}
+}
+
+/// All of a tensor, out of the file.
+fn Shelf.plain(mut s: Shelf, file: [u8], name: str, rows: u64, cols: u64) -> Vec<f32> {
+    let t = s.take(name, rows, cols)
+    let out: Vec<f32> = Vec.filled(t.rows * t.cols, 0.0f32)
+    for r in 0..t.rows { t.row(file, r, mut out.items.slice_mut(r * t.cols, (r + 1) * t.cols)) }
+    out
+}
+
+fn Shelf.norm(mut s: Shelf, file: [u8], name: str, d: u64) -> Norm { Norm { gain: s.plain(file, "${name}.weight", 1, d), bias: s.plain(file, "${name}.bias", 1, d) } }
+
+fn Shelf.dense(mut s: Shelf, file: [u8], name: str, rows: u64, cols: u64, biased: bool) -> Dense {
+    Dense { w: s.take("${name}.weight", rows, cols), bias: if biased { s.plain(file, "${name}.bias", 1, rows) } else { [] } }
+}
+
+fn Shelf.look(mut s: Shelf, file: [u8], name: str, d: u64) -> Look {
+    Look { query: s.dense(file, "${name}.query", d, d, true), key: s.dense(file, "${name}.key", d, d, false), value: s.dense(file, "${name}.value", d, d, true), out: s.dense(file, "${name}.out", d, d, true) }
+}
+
+fn Shelf.block(mut s: Shelf, file: [u8], name: str, d: u64, writes: bool) -> Block {
+    let b = Block {
+        look_norm: s.norm(file, "${name}.attn_ln", d)
+        look: s.look(file, "${name}.attn", d)
+        think_norm: s.norm(file, "${name}.mlp_ln", d)
+        widen: s.dense(file, "${name}.mlp.0", d * 4, d, true)
+        narrow: s.dense(file, "${name}.mlp.2", d, d * 4, true)
+    }
+    if writes {
+        b.heard_norm = s.norm(file, "${name}.cross_attn_ln", d)
+        b.heard = s.look(file, "${name}.cross_attn", d)
+    }
+    b
+}
+
+/// The weights of a look at three moments in a row, which in the file go by the number of each moment and not by the
+/// moment. With zeros at the end if they do not go by eights.
+fn Shelf.three(mut s: Shelf, file: [u8], name: str, rows: u64, cols: u64) -> Vec<f32> {
+    let flat = s.plain(file, name, rows, cols * 3)
+    let out: Vec<f32> = Vec.filled(flat.len(), 0.0f32)
+    if flat.len() == 0 { return out }
+    for r in 0..rows { for c in 0..cols { for k in 0..3 { out[(r * 3 + k) * cols + c] = flat[(r * cols + c) * 3 + k] } } }
+    out
+}
+
+/// What is never written: the signs, alone or after a space, and some that go in pairs.
+const SIGNS: str = "\" # ( ) * + / : ; < = > @ [ \\ ] ^ _ ` { | } ~ 「 」 『 』 << >> <<< >>> -- --- -( -[ (' (\" (( )) ((( ))) [[ ]] {{ }} ♪♪ ♪♪♪ ♩ ♪ ♫ ♬ ♭ ♮ ♯"
+
+/// More than any model has of anything: a file that says more is not one.
+const MOST: u64 = 100000
+
+fn read(file: [u8]) -> Net fails { Error } {
+    let r = Reader {}
+    if r.u32(file) != 0x67676d6c { fail .Damaged }
+    let count: Vec<u64> = []
+    for _ in 0..11 { count.push(r.u32(file)) }
+    let (vocabulary, moments, d, heads, layers) = (count[0], count[1], count[2], count[3], count[4])
+    let (room, write_d, write_layers, pitches) = (count[5], count[6], count[8], count[9])
+    if r.short || count.any({ n => n > MOST }) { fail .Damaged }
+    // One that only knows English has some pieces less.
+    if vocabulary < 51865 || d == 0 || d % HEAD != 0 || heads * HEAD != d || write_d != d { fail .Unknown }
+    let (rows, cols) = (r.u32(file), r.u32(file))
+    if rows != pitches || cols != BINS || pitches % 8 != 0 { fail .Unknown }
+    let filters_at = r.skip(file, rows * cols * 4)
+    if r.short { fail .Damaged }
+    let filters: Vec<f32> = Vec.filled(rows * WIDE, 0.0f32)
+    let table = Tensor { kind: .F32, at: filters_at, rows, cols }
+    for i in 0..rows { table.row(file, i, mut filters.items.slice_mut(i * WIDE, i * WIDE + cols)) }
+    let pieces: Vec<(u64, u64)> = []
+    let signs: Set<str> = Set.new()
+    for sign in SIGNS.split(" ") {
+        let _ = signs.insert(" ${sign}")
+        let _ = signs.insert(sign.clone())
+    }
+    // Between words they are fine, not where one begins.
+    let _ = signs.insert(" -")
+    let _ = signs.insert(" '")
+    let unsaid: Vec<u64> = []
+    let known = r.u32(file)
+    if known > vocabulary { fail .Damaged }
+    for i in 0..known {
+        let size = r.u32(file)
+        let at = r.skip(file, size)
+        if r.short { fail .Damaged }
+        pieces.push((at, size))
+        // Some are only half of a letter.
+        let text = std.text.from_utf8_slice(file[at..at + size]) catch { std.Malformed { .. } => "" }
+        if signs.contains(text) { unsaid.push(i) }
+    }
+    let shelf = Shelf {}
+    while r.at < file.len() {
+        let (dims, size, kind) = (r.u32(file), r.u32(file), r.u32(file))
+        if r.short || dims == 0 || dims > 3 || size > 200 { fail .Damaged }
+        // The first is how many numbers go together. The weights of the ear are in three: as many as go in one number.
+        let sides: Vec<u64> = []
+        for _ in 0..dims { sides.push(r.u32(file)) }
+        if r.short || sides.any({ n => n > MOST }) { fail .Damaged }
+        let cols = if dims == 3 { sides[0] * sides[1] } else { sides[0] }
+        let rows = if dims == 1 { 1u64 } else { sides[dims - 1] }
+        // Some that are a single row are written standing.
+        if cols == 1 { std.mem.swap(mut cols, mut rows) }
+        let kind = match kind { 0 => Kind.F32, 1 => Kind.F16, 8 => Kind.Q8, _ => fail Error.Unknown }
+        if kind is .Q8 && cols % 32 != 0 { fail .Damaged }
+        let from = r.skip(file, size)
+        if r.short { fail .Damaged }
+        let name = std.text.from_utf8_slice(file[from..from + size]) catch { std.Malformed { .. } => fail Error.Damaged }
+        let t = Tensor { kind, at: r.at, rows, cols }
+        let _ = r.skip(file, t.row_bytes() * rows)
+        if r.short { fail .Damaged }
+        shelf.all.insert(name, t)
+    }
+    let (hearing, writing): (Vec<Block>, Vec<Block>) = ([], [])
+    for i in 0..layers { hearing.push(shelf.block(file, "encoder.blocks.${i}", d, false)) }
+    for i in 0..write_layers { writing.push(shelf.block(file, "decoder.blocks.${i}", d, true)) }
+    let net = Net {
+        d, moments, room, filters, pitches, hearing, writing, pieces, unsaid
+        waves: waves()
+        first: shelf.three(file, "encoder.conv1.weight", d, pitches)
+        first_bias: shelf.plain(file, "encoder.conv1.bias", 1, d)
+        second: shelf.three(file, "encoder.conv2.weight", d, d)
+        second_bias: shelf.plain(file, "encoder.conv2.bias", 1, d)
+        hear_at: shelf.plain(file, "encoder.positional_embedding", moments, d)
+        hear_norm: shelf.norm(file, "encoder.ln_post", d)
+        words: shelf.take("decoder.token_embedding.weight", vocabulary, d)
+        write_at: shelf.plain(file, "decoder.positional_embedding", room, d)
+        write_norm: shelf.norm(file, "decoder.ln", d)
+        end: 50257
+        // The rest are eight orders and the moments of half a minute, two hundredths apart.
+        languages: vocabulary - 50257 - 1509
+    }
+    if shelf.wrong { fail .Damaged }
+    net
+}
+
+/// Opens the model that is in the file `path`. The file has to stay as it is until it is closed.
+pub fn Model.open(path: str) -> Model needs { std.sys.Fs } fails { Error } {
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch { e => fail Error.File(e) }
+    let net = read(map.view_of()) catch {
+        e => {
+            std.ReadMap.close(move map) ?? ()
+            fail e
+        }
+    }
+    Model { map, net }
+}
+
+pub fn Model.close(move m: Model) {
+    let Model { map, .. } = move m
+    std.ReadMap.close(move map) ?? ()
+}

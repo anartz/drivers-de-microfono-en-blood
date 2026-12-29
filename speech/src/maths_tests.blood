@@ -1,0 +1,149 @@
+namespace speech
+
+/// Numbers that look like chance, always the same.
+@derive(Copy) struct Dice { n: u32 = 7 }
+
+@overflow(wrap) fn Dice.next(mut d: Dice) -> f32 {
+    d.n = d.n * 1664525 + 1013904223
+    (d.n >> 16).to_f32() / 32768.0 - 1.0
+}
+
+fn some(mut d: Dice, n: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for _ in 0..n { out.push(d.next()) }
+    out
+}
+
+fn near(a: [f32], b: [f32], by: f32) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if std.f32.abs(a[i] - b[i]) > by { return false } }
+    true
+}
+
+/// A table of weights as in the file, and the numbers that it stands for.
+fn q8(mut d: Dice, rows: u64, cols: u64) -> (Vec<u8>, Vec<f32>) {
+    let (file, plain): (Vec<u8>, Vec<f32>) = ([], [])
+    for b in 0..rows * cols / 32 {
+        // 1/64, 1/128 and 1/256 in 16 bits.
+        let bits = 0x2400u16 - (b % 3).to_u16() * 0x400
+        file.push((bits & 255).to_u8())
+        file.push((bits >> 8).to_u8())
+        for _ in 0..32 {
+            let v = (d.next() * 127.0).to_i32()
+            file.push((v & 255).to_u8())
+            plain.push(v.to_f32() * std.f16.from_bits(bits).to_f32())
+        }
+    }
+    (file, plain)
+}
+
+fn slowly(w: [f32], cols: u64, x: [f32], step: u64, n: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..n { for r in 0..w.len() / cols {
+        let sum = 0.0f32
+        for c in 0..cols { sum += w[r * cols + c] * x[i * step + c] }
+        out.push(sum)
+    } }
+    out
+}
+
+test "weights times vectors, few and many, narrow and wide" {
+    provide { std.tasks.PoolTasks } {
+        for (rows, cols, n) in [(64u64, 64u64, 1u64), (96u64, 576u64, 3u64), (64u64, 1088u64, 71u64), (3u64, 512u64, 34u64)] {
+            let d = Dice {}
+            let (file, plain) = q8(mut d, rows, cols)
+            let x = some(mut d, n * (cols + 8))
+            let out: Vec<f32> = Vec.filled(n * rows, 9.0f32)
+            times(file, Tensor { kind: .Q8, at: 0, rows, cols }, x, cols + 8, n, mut out)
+            assert near(out, slowly(plain, cols, x, cols + 8, n), 0.03)
+            times_plain(plain, cols, x, cols + 8, n, mut out)
+            assert near(out, slowly(plain, cols, x, cols + 8, n), 0.001)
+        }
+    }
+}
+
+test "a row comes out of the file as it is" {
+    let d = Dice {}
+    let (file, plain) = q8(mut d, 2, 64)
+    let out: Vec<f32> = Vec.filled(64, 0.0f32)
+    Tensor { kind: .Q8, at: 0, rows: 2, cols: 64 }.row(file, 1, mut out)
+    assert near(out, plain[64..128], 0.000001)
+    // 1, -2 and 0.5, in 32 bits and in 16.
+    let three: Vec<f32> = [0.0, 0.0, 0.0]
+    Tensor { kind: .F32, at: 1, rows: 1, cols: 3 }.row([9, 0, 0, 128, 63, 0, 0, 0, 192, 0, 0, 0, 63], 0, mut three)
+    assert near(three, [1.0, -2.0, 0.5], 0.0)
+    Tensor { kind: .F16, at: 0, rows: 1, cols: 3 }.row([0, 60, 0, 192, 0, 56], 0, mut three)
+    assert near(three, [1.0, -2.0, 0.5], 0.0)
+}
+
+test "e to a number, eight at once" {
+    let x = -90.0f32
+    while x < 80.0 {
+        let a = std.simd.f32x8.to_array(exp8(std.simd.f32x8.splat(x)))
+        let right = std.f32.exp(std.f32.max(x, -87.0))
+        assert std.f32.abs(a[3] / right - 1.0) < 0.0001
+        x += 0.37
+    }
+}
+
+test "the bend is nought far below and nothing far above" {
+    provide { std.tasks.PoolTasks } {
+        let x: Vec<f32> = [-30.0, -1.0, -0.5, 0.0, 0.5, 1.0, 3.0, 30.0]
+        bend(mut x)
+        assert near(x, [0.0, -0.1588, -0.1543, 0.0, 0.3457, 0.8412, 2.9964, 30.0], 0.0002)
+    }
+}
+
+test "a vector is put in its place" {
+    provide { std.tasks.PoolTasks } {
+        let m = Norm { gain: Vec.filled(8, 2.0f32), bias: Vec.filled(8, 1.0f32) }
+        let out: Vec<f32> = []
+        m.over([1.0, 1.0, 1.0, 1.0, 3.0, 3.0, 3.0, 3.0], mut out)
+        assert near(out, [-1.0, -1.0, -1.0, -1.0, 3.0, 3.0, 3.0, 3.0], 0.001)
+    }
+}
+
+test "each one takes from what looks like what it is after, and in turn only from what came before" {
+    provide { std.tasks.PoolTasks } {
+        let (n, d) = (11u64, 128u64)
+        let dice = Dice {}
+        let (q, k, v) = (some(mut dice, n * d), some(mut dice, n * d), some(mut dice, n * d))
+        let known = Known.new(20, d)
+        spread(k, n, d, 20, 0, mut known.keys)
+        spread(v, n, d, 20, 0, mut known.values)
+        for in_turn in [false, true] {
+            let out: Vec<f32> = []
+            if in_turn { attend(q, n, d, known, 0, true, mut out) } else { attend(q, n, d, known, n, false, mut out) }
+            let right: Vec<f32> = Vec.filled(n * d, 0.0f32)
+            for h in 0..2 { for t in 0..n {
+                let (sum, weights): (f32, Vec<f32>) = (0.0, [])
+                for j in 0..if in_turn { t + 1 } else { n } {
+                    let s = 0.0f32
+                    for i in 0..64 { s += q[t * d + h * 64 + i] * k[j * d + h * 64 + i] }
+                    weights.push(std.f32.exp(s / 8.0))
+                    sum += weights[j]
+                }
+                for j in 0..weights.len() { for i in 0..64 { right[t * d + h * 64 + i] += weights[j] / sum * v[j * d + h * 64 + i] } }
+            } }
+            assert near(out, right, 0.0002)
+        }
+    }
+}
+
+test "a tone is heard in its place" {
+    provide { std.tasks.PoolTasks } {
+        // A filter for each four frequencies: 1000 a second is the one numbered 25, and the filter 6.
+        let filters: Vec<f32> = Vec.filled(48 * WIDE, 0.0f32)
+        for i in 0..48 { for k in 0..4 { filters[i * WIDE + i * 4 + k] = 1.0 } }
+        let sound: Vec<f32> = []
+        for i in 0..8000 { sound.push(std.f32.sin(i.to_f32() * 6.2831855 * 1000.0 / 16000.0)) }
+        let out = pitches(waves(), filters, sound, 80)
+        for t in [0u64, 20u64, 40u64] {
+            let best = 0u64
+            for i in 0..48 { if out[t * 48 + i] > out[t * 48 + best] { best = i } }
+            assert best == 6
+        }
+        // Past the end there is nothing: as low as it gets.
+        assert std.f32.abs(out[40 * 48 + 6] - out[70 * 48 + 6] - 2.0) < 0.001
+    }
+}

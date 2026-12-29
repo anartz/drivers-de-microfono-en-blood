@@ -15,8 +15,10 @@ de voz a texto. El sistema convierte lo que haga falta.
 ## Usarlo
 
 ```sh
-blood pkg add github:anartz/drivers-de-microfono-en-blood@v0.1.0 --name mic --allow-ffi --caps .Clock,.Env,.Fs,.Net
+blood pkg add https://github.com/anartz/drivers-de-microfono-en-blood.git --branch main --name mic --allow-ffi --caps .Clock,.Env,.Fs,.Net
 ```
+
+`package.lock` apunta la versión exacta, y no cambia hasta que se pida con `blood pkg update mic`.
 
 ```blood
 pub fn main() {
@@ -73,3 +75,16 @@ test "se oye lo que se dice" {
 ```
 
 `mic.Fake.unplug()` lo desenchufa.
+
+## Qué se ha probado
+
+El 29 de diciembre de 2026, con un tono de 440 Hz por un micrófono virtual, y con lo grabado medido:
+
+| Sistema | Dónde |
+| --- | --- |
+| Linux | Ubuntu 24.04, con PulseAudio 16.1 y con PipeWire 1.0.5 |
+| Windows | Windows Server 2025, y Wine 9.0 |
+| Mac | macOS 15, con Intel y con chip de Apple |
+
+En los tres: grabar, no leer durante cuatro segundos sin perder nada, y abrir y cerrar 60 veces. Sin probar: una voz por
+un micrófono físico, el aviso de permiso de macOS y un Mac que se queda sin ningún micrófono.

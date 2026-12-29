@@ -4,6 +4,6 @@ Package {
     entry: "dictate.main"
     deps: [
         Dep { name: "mic", caps: [.Clock, .Env, .Fs, .Net], allow_ffi: true }
-        Dep { name: "speech", caps: [.Fs] }
+        Dep { name: "speech", caps: [.Fs, .Scheduler] }
     ]
 }

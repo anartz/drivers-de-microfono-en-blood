@@ -3,6 +3,6 @@ Package {
     name: "speech"
     version: "0.1.0"
     src: "src"
-    caps: [.Fs]
+    caps: [.Fs, .Scheduler]
     test_caps: [.Fs, .Scheduler]
 }

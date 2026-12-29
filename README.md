@@ -86,7 +86,7 @@ sabe español y otros 98 idiomas. No sale nada a internet, y no lleva dentro ni 
 le vale cualquier sonido de 16 000 muestras por segundo.
 
 ```sh
-blood pkg add https://github.com/anartz/drivers-de-microfono-en-blood.git --branch main --path speech --name speech --caps .Fs
+blood pkg add https://github.com/anartz/drivers-de-microfono-en-blood.git --branch main --path speech --name speech --caps .Fs,.Scheduler
 ```
 
 ```blood

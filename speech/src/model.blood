@@ -4,6 +4,7 @@
 namespace speech
 
 /// Why there is no model.
+@derive(Show)
 pub enum Error {
     /// The file cannot be read.
     File(std.sys.IoError)

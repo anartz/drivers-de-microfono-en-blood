@@ -1,0 +1,5 @@
+/// The driver, and a program that shows how it is used.
+Workspace {
+    members: [".", "example"]
+    toolchain: "0.0.26"
+}

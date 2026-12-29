@@ -1,0 +1,6 @@
+/// Records what the microphone hears in a WAV file.
+Package {
+    name: "example"
+    entry: "example.main"
+    deps: [Dep { name: "mic", caps: [.Clock, .Env, .Fs, .Net], allow_ffi: true }]
+}

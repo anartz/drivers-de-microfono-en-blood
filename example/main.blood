@@ -1,0 +1,48 @@
+/// Records what the microphone hears in a WAV file: `example [SECONDS] [FILE]`.
+namespace example
+
+const RATE: u32 = 16000
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, mic.System } {
+        let args = std.os.args()
+        let seconds = if args.len() > 0 { std.num.parse_u64(args[0]) ?? 5 } else { 5 }
+        let file: str = if args.len() > 1 { args[1].clone() } else { "voice.wav" }
+        let sound = record(seconds) catch { e => { std.sys.Stdio.eprintln("example: ${why(e)}"); return 1 } }
+        std.sys.Fs.write(file, wav(sound)) catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("example: cannot write ${file}"); return 1 } }
+        std.sys.Stdio.eprintln("${sound.len()} samples in ${file}")
+        0
+    }
+}
+
+fn record(seconds: u64) -> Vec<i16> needs { mic.Mic } fails { mic.Error } {
+    let m = mic.Mic.open(mic.Options { app: "Blood example" })?
+    defer mic.Mic.close(move m)
+    let out: Vec<i16> = []
+    let part = Vec.filled<i16>(1600, 0)
+    while out.len() < seconds * RATE.to_u64() {
+        let n = mic.Mic.read(mut m, mut part, 1000)?
+        for x in part[..n] { out.push(x) }
+    }
+    out
+}
+
+fn why(e: mic.Error) -> str {
+    match e {
+        .NoMicrophone => "there is no microphone"
+        .NotAllowed => "the system does not let this program listen"
+        .NoServer => "there is no sound server"
+        .Lost => "the microphone has stopped"
+        _ => "$e"
+    }
+}
+
+fn wav(sound: Vec<i16>) -> Vec<u8> {
+    let bytes = (sound.len() * 2).to_u32()
+    let b = std.bytes.Bytes.with_capacity(44 + sound.len() * 2)
+    b.push_str("RIFF"); b.push_u32_le(36 + bytes); b.push_str("WAVEfmt ")
+    b.push_u32_le(16); b.push_u16_le(1); b.push_u16_le(1); b.push_u32_le(RATE); b.push_u32_le(RATE * 2); b.push_u16_le(2); b.push_u16_le(16)
+    b.push_str("data"); b.push_u32_le(bytes)
+    for x in sound { b.push_u16_le((x.to_i32() & 0xffff).to_u16()) }
+    std.bytes.Bytes.into_vec(move b)
+}

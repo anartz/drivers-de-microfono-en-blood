@@ -1,0 +1,88 @@
+/// The microphone, in 16-bit samples of one channel.
+///
+/// ```blood
+/// provide { std.sys.Host, mic.System } {
+///     let m = mic.Mic.open(mic.Options {})?
+///     defer mic.Mic.close(move m)
+///     let heard = Vec.filled<i16>(1600, 0)
+///     let n = mic.Mic.read(mut m, mut heard, 100)?
+///     // heard[..n] is what was said since the last time
+/// }
+/// ```
+namespace mic
+
+/// How the microphone is opened. The system's own is used, the one that is chosen in its settings.
+pub struct Options {
+    /// Samples a second, from 8000 to 48000. The system converts. 16000 is what speech recognition asks for.
+    pub rate: u32 = 16000
+    /// Who listens, as the sound settings of Linux show it.
+    pub app: str = "Blood"
+}
+
+/// Why nothing is heard.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// There is no microphone connected.
+    NoMicrophone
+    /// The system, or the person, does not let this program listen.
+    NotAllowed
+    /// There is no sound server: neither PipeWire nor PulseAudio. Only on Linux.
+    NoServer
+    /// The rate is not between 8000 and 48000.
+    BadRate
+    /// It was heard, and it is not any more: it was unplugged, or the sound server stopped. Close it and open it again.
+    Lost
+    /// This system has no way to listen, such as WebAssembly.
+    Unsupported
+    /// Something else, with the number that the system gives it.
+    System(i32)
+}
+
+/// An open microphone: it has to be closed. It is one of the two: a recording of a sound server's, or a queue of the
+/// system's. The one for tests is neither.
+pub linear struct Line {
+    priv pulse: Vec<Pulse>
+    priv queue: Vec<Queue>
+}
+
+/// The microphone. A program asks for it with `needs { mic.Mic }`, and its `main` says which one: `System`. A test says
+/// `Fake`.
+pub service Mic {
+    /// Starts to listen. On a Mac, the first time, the system asks the person; until they say yes, only silence is heard.
+    fn open(options: Options) -> Line fails { Error }
+    /// Puts in `to` what has been heard since the last time, and says how many samples. If there is nothing yet it waits
+    /// for something, `ms` at most: 0 does not wait. Whoever does not read for five seconds loses what was said.
+    fn read(mut line: Line, mut to: [i16], ms: u64) -> u64 fails { Error }
+    /// Stops listening.
+    fn close(move line: Line)
+}
+
+/// What `main` provides for the microphone of the computer.
+pub bundle System = { Live, Memory, Winmm, CoreAudio }
+
+pub layer Live: Mic needs { Memory, Winmm, CoreAudio, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    fn open(options: Options) -> Line fails { Error } {
+        check_rate(options.rate)?
+        if std.os.target() is .Linux {
+            let p = pulse_open(options)?
+            let pulse = Vec.new_linear<Pulse>()
+            pulse.push_linear(move p)
+            return Line { pulse, queue: [] }
+        }
+        if std.os.target() is .Windows { return Line { pulse: Vec.new_linear<Pulse>(), queue: [windows_open(options.rate)?] } }
+        if std.os.target() is .MacOs { return Line { pulse: Vec.new_linear<Pulse>(), queue: [mac_open(options.rate)?] } }
+        fail .Unsupported
+    }
+    fn read(mut line: Line, mut to: [i16], ms: u64) -> u64 fails { Error } {
+        if line.pulse.len_linear() > 0 { return pulse_read(mut line.pulse[0], mut to, ms)? }
+        if line.queue.len() > 0 { return queue_read(mut line.queue[0], mut to, ms)? }
+        0
+    }
+    fn close(move line: Line) {
+        let Line { pulse, queue } = move line
+        Vec.drain_with(move pulse) { move p => pulse_close(move p) }
+        for q in move queue { queue_close(move q) }
+    }
+}
+
+priv fn check_rate(rate: u32) fails { Error } { if rate < 8000 || rate > 48000 { fail .BadRate } }

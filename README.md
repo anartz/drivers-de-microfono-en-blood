@@ -135,7 +135,7 @@ El 29 de diciembre de 2026, con un tono de 440 Hz por un micrófono virtual, y c
 | --- | --- |
 | Linux | Ubuntu 24.04, con PulseAudio 16.1 y con PipeWire 1.0.5 |
 | Windows | Windows Server 2025, y Wine 9.0 |
-| Mac | macOS 15 con Intel; con chip de Apple, la versión 0.2.0 |
+| Mac | macOS 15, con Intel y con chip de Apple |
 
 En los tres: grabar, no leer durante cuatro segundos sin perder nada, abrir y cerrar 60 veces, y dos a la vez. En Linux,
 además, sin micrófono, sin servidor de sonido, con el micrófono quitado a mitad y con el servidor colgado; en Windows, con

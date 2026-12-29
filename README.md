@@ -64,8 +64,9 @@ fn listen() needs { mic.Mic } fails { mic.Error } {
 | `System(n)` | Otra cosa, con el número que le da el sistema |
 
 En Mac, la primera vez, el sistema pregunta a la persona. Hasta que contesta, `mic.Mic.asking(m)` es verdad y solo llega
-silencio; si dice que no, `read` falla con `NotAllowed`. Si el programa es una aplicación con su carpeta `.app`, su
-`Info.plist` necesita `NSMicrophoneUsageDescription`; si se arranca desde una terminal, el permiso es el de la terminal.
+silencio: lo que se lea mientras tanto no cuenta como oído. Si dice que no, `read` falla con `NotAllowed`. Si el programa
+es una aplicación con su carpeta `.app`, su `Info.plist` necesita `NSMicrophoneUsageDescription`; si se arranca desde una
+terminal, el permiso es el de la terminal.
 
 ## Probar un programa sin micrófono
 
@@ -138,9 +139,9 @@ El 29 de diciembre de 2026, con un tono de 440 Hz por un micrófono virtual, y c
 | Mac | macOS 15, con Intel y con chip de Apple |
 
 En los tres: grabar, no leer durante cuatro segundos sin perder nada, abrir y cerrar 60 veces, y dos a la vez. En Linux,
-además, sin micrófono, sin servidor de sonido, con el micrófono quitado a mitad y con el servidor colgado; en Windows, con
-el micrófono prohibido en los ajustes de privacidad. Sin probar: una voz por
-un micrófono físico, el aviso de permiso de macOS (solo se ha imitado que la persona dice que sí) y un Mac que se queda sin ningún micrófono.
+además, sin micrófono, sin servidor de sonido, con el micrófono quitado a mitad y con el servidor colgado; en Windows,
+con el micrófono prohibido en los ajustes de privacidad. Sin probar: una voz por un micrófono físico, el aviso de
+permiso de macOS (solo se ha imitado que la persona dice que sí) y un Mac que se queda sin ningún micrófono.
 
 `speech`, en Linux: con frases en español por un micrófono virtual, y con ruido, teclas y un zumbido. Los modelos eran los
 mismos pesos, convertidos aquí a ese formato: falta probar el archivo tal como se baja.

@@ -27,10 +27,8 @@ priv const ERR_NO_ENTITY: u32 = 5
 priv const PATIENCE_NS: u64 = 10000000000
 
 /// A recording of the server's.
-priv linear struct Pulse {
-    fd: std.os.Fd
-    poll: std.sys.Poller
-    ready: Vec<std.sys.PollEvent>
+priv struct Pulse {
+    fd: i32
     /// What has come and has not been looked at.
     inbox: std.bytes.Bytes
     /// Sound that has not been read, from `at` on.
@@ -38,6 +36,8 @@ priv linear struct Pulse {
     at: u64
     channel: u32
     lost: bool
+    /// Since when nothing comes, if it does not.
+    quiet: Option<u64>
 }
 
 /// A command as it is written: first its packet's head, whose length is known at the end.
@@ -158,27 +158,24 @@ priv fn sockets() -> Vec<str> needs { std.sys.Env } {
 
 /// The password that programs of the same person share. It is only asked for when the server cannot tell who it is, as
 /// from inside a container: without it, zeros.
-priv fn cookie() -> Vec<u8> needs { std.sys.Env, std.sys.Fs } {
+priv fn cookie() -> Vec<u8> needs { Socket, std.sys.Env } {
     let files: Vec<str> = []
     if std.sys.Env.var("PULSE_COOKIE") is .Some(file) { files.push(file.clone()) }
     if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(dir) { files.push("${dir}/pulse/cookie") }
     if std.sys.Env.var("HOME") is .Some(dir) { files.push("${dir}/.config/pulse/cookie"); files.push("${dir}/.pulse-cookie") }
-    for file in files {
-        let b = std.sys.Fs.read(file) catch { std.sys.IoError { .. } => continue }
-        if b.len() == COOKIE { return b }
-    }
+    let b = Vec.filled<u8>(COOKIE, 0)
+    for file in files { if start_of(file, mut b) { return b } }
     Vec.filled<u8>(COOKIE, 0)
 }
 
-priv fn pulse_open(options: Options) -> Pulse needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Error } {
-    let p = connect()?
-    errdefer pulse_close(move p)
-    pulse_start(mut p, options, cookie())?
+priv fn pulse_open(options: Options) -> Pulse needs { Memory, Socket, std.sys.Clock, std.sys.Env } fails { Error } {
+    let p = watched(connect()?)
+    pulse_start(mut p, options, cookie()) catch { e => { pulse_close(p); fail e } }
     p
 }
 
 /// Says who it is, and asks for the recording.
-priv fn pulse_start(mut p: Pulse, options: Options, cookie: Vec<u8>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+priv fn pulse_start(mut p: Pulse, options: Options, cookie: Vec<u8>) needs { Memory, Socket, std.sys.Clock } fails { Error } {
     let until = std.sys.Clock.now() + PATIENCE_NS
     p.send(auth_command(1, cookie))?
     let _ = p.answer(1, until)?
@@ -193,42 +190,31 @@ priv fn pulse_start(mut p: Pulse, options: Options, cookie: Vec<u8>) needs { std
     p.channel = channel
 }
 
-priv fn connect() -> Pulse needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Env } fails { Error } {
+/// The first server that answers.
+priv fn connect() -> i32 needs { Memory, Socket, std.sys.Env } fails { Error } {
     let why = Error.NoServer
     for path in sockets() {
-        let fd = std.sys.Unix.connect(path) catch {
-            std.sys.IoError { kind, .. } => {
-                if kind is .Denied | .NotPermitted { why = .NotAllowed }
-                continue
-            }
+        match plugged_into(path) {
+            .Ok(fd) => return fd
+            .Err(EACCES | EPERM) => why = .NotAllowed
+            .Err(_) => ()
         }
-        return watched(move fd)?
     }
     fail why
 }
 
-priv fn watched(move fd: std.os.Fd) -> Pulse needs { std.sys.Net, std.sys.Poll } fails { Error } {
-    errdefer std.sys.Net.close_quiet(move fd)
-    let poll = std.sys.Poll.open() catch { std.sys.IoError { kind, .. } => fail trouble(kind) }
-    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable)) catch { std.sys.IoError { kind, .. } => fail trouble(kind) }
-    Pulse { fd, poll, ready: [], inbox: std.bytes.Bytes.new(), sound: std.bytes.Bytes.new(), at: 0, channel: NONE, lost: false }
-}
+priv fn watched(fd: i32) -> Pulse { Pulse { fd, inbox: std.bytes.Bytes.new(), sound: std.bytes.Bytes.new(), at: 0, channel: NONE, lost: false, quiet: .None } }
 
-priv fn trouble(kind: std.sys.IoKind) -> Error { if kind is .Other(code) { .System(code) } else { .Lost } }
+// The server ends the recording when nobody is left at the other side.
+priv fn pulse_close(p: Pulse) needs { Socket } { let _ = Socket.leave(p.fd) }
 
-priv fn pulse_close(move p: Pulse) needs { std.sys.Net, std.sys.Poll } {
-    // The server ends the recording when nobody is left at the other side.
-    let Pulse { fd, poll, .. } = move p
-    let _ = try std.sys.Poll.close(mut poll)
-    std.sys.Net.close_quiet(move fd)
-}
-
-priv fn Pulse.send(mut p: Pulse, b: std.bytes.Bytes) needs { std.sys.Net } fails { Error } {
-    std.sys.Net.send(p.fd, b.view_of()) catch { std.sys.IoError { .. } => fail .Lost }
+/// Says it all. The orders are short and there are three: if they do not fit, nobody is taking them.
+priv fn Pulse.send(p: Pulse, b: std.bytes.Bytes) needs { Socket } fails { Error } {
+    if Socket.give(p.fd, b.view_of(), b.len(), MSG_NOSIGNAL) != b.len().to_i64() { fail .Lost }
 }
 
 /// What the server answers to the command `tag`, without its first two numbers.
-priv fn Pulse.answer(mut p: Pulse, tag: u32, until: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+priv fn Pulse.answer(mut p: Pulse, tag: u32, until: u64) -> Vec<u8> needs { Memory, Socket, std.sys.Clock } fails { Error } {
     loop {
         while p.packet()? is .Some((channel, body)) {
             if channel != CONTROL { continue }
@@ -263,11 +249,13 @@ priv fn Pulse.packet(mut p: Pulse) -> Option<(u32, Vec<u8>)> fails { Error } {
 }
 
 /// Waits for something to come, and takes it.
-priv fn Pulse.wait(mut p: Pulse, ns: u64) needs { std.sys.Net, std.sys.Poll } fails { Error } {
-    let n = std.sys.Poll.wait(mut p.poll, mut p.ready, .Some(ns)) catch { std.sys.IoError { .. } => fail .Lost }
-    if n == 0 { return }
-    let came = std.sys.Net.recv_upto(p.fd, mut p.inbox, 65536) catch { std.sys.IoError { .. } => fail .Lost }
-    if came == 0 { fail .Lost }
+priv fn Pulse.wait(mut p: Pulse, ns: u64) needs { Memory, Socket } fails { Error } {
+    if !comes(p.fd, ns) { return }
+    let some: [u8; 16384] = [0; 16384]
+    let n = Socket.take(p.fd, mut some, 16384, 0)
+    if n > 0 { p.inbox.push_bytes(some[..n.to_u64()]); return }
+    // 0 is that there is nobody at the other side any more.
+    if n == 0 || !(errno() is EINTR | EAGAIN) { fail .Lost }
 }
 
 /// Takes the sound out of the packets that have come.
@@ -281,7 +269,7 @@ priv fn Pulse.sort(mut p: Pulse) fails { Error } {
     }
 }
 
-priv fn pulse_read(mut p: Pulse, mut to: [i16], ms: u64) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+priv fn pulse_read(mut p: Pulse, mut to: [i16], ms: u64) -> u64 needs { Memory, Socket, std.sys.Clock } fails { Error } {
     if to.len() == 0 { return 0 }
     let until = end_of(ms)
     p.sort()?
@@ -293,7 +281,16 @@ priv fn pulse_read(mut p: Pulse, mut to: [i16], ms: u64) -> u64 needs { std.sys.
         continue(std.sys.Clock.now(), true)
     }
     let n = std.num.min<u64>(to.len(), (p.sound.len() - p.at) / 2)
-    if n == 0 && p.lost { fail .Lost }
+    if n == 0 {
+        if p.lost { fail .Lost }
+        // A server that has got stuck does not say so either.
+        let now = std.sys.Clock.now()
+        let since = p.quiet ?? now
+        if now - since > GONE_NS { fail .Lost }
+        p.quiet = .Some(since)
+        return 0
+    }
+    p.quiet = .None
     for i in 0..n { to[i] = std.bytes.load_i16_le(p.sound.view_of(), p.at + i * 2) }
     p.at += n * 2
     if p.at == p.sound.len() { p.sound.clear(); p.at = 0 }

@@ -2,5 +2,5 @@
 Package {
     name: "example"
     entry: "example.main"
-    deps: [Dep { name: "mic", caps: [.Clock, .Env, .Fs, .Net], allow_ffi: true }]
+    deps: [Dep { name: "mic", caps: [.Clock, .Env], allow_ffi: true }]
 }

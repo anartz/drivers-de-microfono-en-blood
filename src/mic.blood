@@ -59,32 +59,31 @@ pub service Mic {
 }
 
 /// What `main` provides for the microphone of the computer.
-pub bundle System = { Live, Memory, Winmm, CoreAudio }
+pub bundle System = { Live, Memory, Socket, Winmm, CoreAudio }
 
-pub layer Live: Mic needs { Memory, Winmm, CoreAudio, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+pub layer Live: Mic needs { Memory, Socket, Winmm, CoreAudio, std.sys.Clock, std.sys.Env } {
     fn open(options: Options) -> Line fails { Error } {
         check_rate(options.rate)?
-        if std.os.target() is .Linux {
-            let p = pulse_open(options)?
-            let pulse = Vec.new_linear<Pulse>()
-            pulse.push_linear(move p)
-            return Line { pulse, queue: [] }
-        }
-        if std.os.target() is .Windows { return Line { pulse: Vec.new_linear<Pulse>(), queue: [windows_open(options.rate)?] } }
-        if std.os.target() is .MacOs { return Line { pulse: Vec.new_linear<Pulse>(), queue: [mac_open(options.rate)?] } }
+        if std.os.target() is .Linux { return Line { pulse: [pulse_open(options)?], queue: [] } }
+        if std.os.target() is .Windows { return Line { pulse: [], queue: [windows_open(options.rate)?] } }
+        if std.os.target() is .MacOs { return Line { pulse: [], queue: [mac_open(options.rate)?] } }
         fail .Unsupported
     }
     fn read(mut line: Line, mut to: [i16], ms: u64) -> u64 fails { Error } {
-        if line.pulse.len_linear() > 0 { return pulse_read(mut line.pulse[0], mut to, ms)? }
+        if std.os.target() is .Linux { if line.pulse.len() > 0 { return pulse_read(mut line.pulse[0], mut to, ms)? } }
         if line.queue.len() > 0 { return queue_read(mut line.queue[0], mut to, ms)? }
         0
     }
     fn close(move line: Line) {
         let Line { pulse, queue } = move line
-        Vec.drain_with(move pulse) { move p => pulse_close(move p) }
+        if std.os.target() is .Linux { for p in pulse { pulse_close(p) } }
         for q in move queue { queue_close(move q) }
     }
 }
+
+/// A microphone always brings something, even if nobody speaks. After this long with nothing, it is gone. One
+/// without wires can take a few seconds to start.
+priv const GONE_NS: u64 = 5000000000
 
 priv fn check_rate(rate: u32) fails { Error } { if rate < 8000 || rate > 48000 { fail .BadRate } }
 

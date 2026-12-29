@@ -31,11 +31,11 @@ priv fn recorded(channel: u32, source: str) -> Vec<u8> {
 }
 
 /// What is heard of a server that has already said all this, until it says no more.
-priv fn hear(said: [Vec<u8>]) -> Vec<i16> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+priv fn hear(said: [Vec<u8>]) -> Vec<i16> needs { Memory, Socket, std.sys.Unix, std.sys.Net, std.sys.Clock } fails { Error } {
     let (ours, theirs) = std.sys.Unix.pair() catch { std.sys.IoError { .. } => fail .System(-1) }
     defer std.sys.Net.close_quiet(move theirs)
-    let p = watched(move ours)?
-    defer pulse_close(move p)
+    let p = watched(std.os.into_raw(move ours))
+    defer pulse_close(p)
     for one in said { std.sys.Net.send(theirs, one) catch { std.sys.IoError { .. } => fail .System(-2) } }
     pulse_start(mut p, Options {}, Vec.filled<u8>(COOKIE, 0))?
     let out: Vec<i16> = []
@@ -58,7 +58,7 @@ priv fn after_hello(more: [Vec<u8>]) -> Vec<Vec<u8>> {
 
 @target(os: "linux")
 test "the sound of its recording is heard, and no other" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Memory, Socket } {
         let r = try hear(after_hello([
             packet(CONTROL, recorded(4, "mic"))
             packet(4, [1, 0, 2, 0])
@@ -72,7 +72,7 @@ test "the sound of its recording is heard, and no other" {
 
 @target(os: "linux")
 test "with no microphone it does not listen to what the computer plays" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Memory, Socket } {
         assert (try hear(after_hello([packet(CONTROL, recorded(4, "speakers.monitor"))]))) == .Err(.NoMicrophone)
         assert (try hear(after_hello([packet(CONTROL, numbers([CMD_ERROR, 3, ERR_NO_ENTITY]))]))) == .Err(.NoMicrophone)
     }
@@ -80,7 +80,7 @@ test "with no microphone it does not listen to what the computer plays" {
 
 @target(os: "linux")
 test "what the server refuses is said by its name" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Memory, Socket } {
         assert (try hear([packet(CONTROL, numbers([CMD_ERROR, 1, ERR_ACCESS]))])) == .Err(.NotAllowed)
         assert (try hear(after_hello([packet(CONTROL, numbers([CMD_ERROR, 3, 15]))]))) == .Err(.System(15))
         assert (try hear(after_hello([packet(CONTROL, numbers([CMD_ERROR, 3, NONE]))]))) == .Err(.System(0x7fffffff))
@@ -89,7 +89,7 @@ test "what the server refuses is said by its name" {
 
 @target(os: "linux")
 test "when the recording ends or fails, it is lost" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Memory, Socket } {
         for end in [numbers([CMD_KILLED, NONE, 4]), numbers([CMD_ERROR, NONE, 25])] {
             assert (try hear(after_hello([packet(CONTROL, recorded(4, "mic")), packet(CONTROL, end)]))) == .Err(.Lost)
         }
@@ -98,13 +98,51 @@ test "when the recording ends or fails, it is lost" {
 
 @target(os: "linux")
 test "an answer that is not understood does not break anything" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Memory, Socket } {
         let short = recorded(4, "mic")
         for n in [0u64, 5, 10, 20, 35, 45, 48] {
             assert (try hear(after_hello([packet(CONTROL, short[..n])]))) == .Err(.Lost)
         }
         // A packet that says that it is longer than any.
         assert (try hear([[0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]])) == .Err(.Lost)
+    }
+}
+
+@target(os: "linux")
+test "a server that gets stuck without saying so is lost, and one that only takes its time is not" {
+    provide { std.sys.Host, Memory, Socket } {
+        let (ours, theirs) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move theirs)
+        let p = watched(std.os.into_raw(move ours))
+        defer pulse_close(p)
+        p.channel = 4
+        let to: [i16; 3] = [0; 3]
+        provide { std.sys.Clock.Test } {
+            assert pulse_read(mut p, mut to, 0)? == 0
+            std.sys.Clock.Test.advance(std.time.millis(4000))
+            assert pulse_read(mut p, mut to, 0)? == 0
+            std.sys.Net.send(theirs, packet(4, [5, 0]))?
+            assert pulse_read(mut p, mut to, 0)? == 1
+            // It counts again from the last sound.
+            std.sys.Clock.Test.advance(std.time.millis(4000))
+            assert pulse_read(mut p, mut to, 0)? == 0
+            std.sys.Clock.Test.advance(std.time.millis(6000))
+            assert (try pulse_read(mut p, mut to, 0)) == .Err(.Lost)
+        }
+    }
+}
+
+@target(os: "linux")
+test "with no server, or one that does not answer, it says so" {
+    provide { Memory, Socket, std.sys.Env.Test } {
+        std.sys.Env.Test.set("PULSE_SERVER", "unix:/nowhere/at/all")
+        assert (try connect()) == .Err(.NoServer)
+        // Longer than what the system takes.
+        std.sys.Env.Test.set("PULSE_SERVER", "unix:/${"a".repeat(200)}")
+        assert (try connect()) == .Err(.NoServer)
+        let zeros = Vec.filled<u8>(COOKIE, 0)
+        std.sys.Env.Test.set("PULSE_COOKIE", "/nowhere/at/all")
+        assert cookie() == zeros
     }
 }
 

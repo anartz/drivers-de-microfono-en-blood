@@ -25,7 +25,7 @@ pub layer Fake: Mic, FakeControl {
         check_rate(options.rate)?
         let plugged = heard.with_mutex { h => h.plugged }
         if !plugged { fail .NoMicrophone }
-        Line { pulse: Vec.new_linear<Pulse>(), queue: [] }
+        Line { pulse: [], queue: [] }
     }
     fn read(mut _line: Line, mut to: [i16], _ms: u64) -> u64 fails { Error } {
         let room = to.len()
@@ -40,9 +40,8 @@ pub layer Fake: Mic, FakeControl {
         some.len()
     }
     fn close(move line: Line) {
-        // Only its own come here, that have nothing. The one of another would be left open.
-        let Line { pulse, .. } = move line
-        Vec.drain_with(move pulse) { move p => let Pulse { fd, .. } = move p; let _ = std.os.into_raw(move fd) }
+        // Only its own come here, that have nothing.
+        let Line { .. } = move line
     }
     fn say(sound: [i16]) { heard.with_mutex { mut h => for x in sound { h.sound.push(x) } } }
     fn plug(yes: bool) { heard.with_mutex { mut h => h.plugged = yes } }

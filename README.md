@@ -1,7 +1,7 @@
 # drivers-de-microfono-en-blood
 
 El micrófono, para cualquier programa hecho en [Blood](https://blood-lang.org) 0.0.26. Todo en Blood: sin C, sin nada
-que instalar y sin otros paquetes.
+que instalar y sin otros paquetes. En Linux añade unos 60 KB al programa.
 
 | Sistema | Con qué habla | Hace falta |
 | --- | --- | --- |
@@ -18,7 +18,7 @@ y sin salir del ordenador. Quien solo quiera el micrófono no se lo lleva.
 ## Usarlo
 
 ```sh
-blood pkg add https://github.com/anartz/drivers-de-microfono-en-blood.git --branch main --name mic --allow-ffi --caps .Clock,.Env,.Fs,.Net
+blood pkg add https://github.com/anartz/drivers-de-microfono-en-blood.git --branch main --name mic --allow-ffi --caps .Clock,.Env
 ```
 
 `package.lock` apunta la versión exacta, y no cambia hasta que se pida con `blood pkg update mic`.
@@ -44,6 +44,8 @@ fn listen() needs { mic.Mic } fails { mic.Error } {
 
 - Con `0` en vez de `100`, `read` no espera nunca: sirve para mirar en cada fotograma de una ventana.
 - Hay que leer a menudo: lo que se oye se guarda cinco segundos y, a partir de ahí, se pierde.
+- Nunca se queda esperando más de lo que se le pide. Si el sistema de sonido se cuelga y no llega nada en cinco segundos,
+  `read` falla con `Lost`.
 - Se oye el micrófono elegido en los ajustes del sistema. Si se desenchufa, `read` falla con `Lost`; en Mac, si queda
   otro micrófono, sigue con ese.
 
@@ -56,7 +58,7 @@ fn listen() needs { mic.Mic } fails { mic.Error } {
 | `NoMicrophone` | No hay ningún micrófono |
 | `NotAllowed` | El sistema, o la persona, no deja escuchar a este programa |
 | `NoServer` | En Linux, no hay ni PipeWire ni PulseAudio |
-| `Lost` | Se ha desenchufado, o el sistema de sonido ha parado: hay que cerrar y volver a abrir |
+| `Lost` | Se ha desenchufado, o el sistema de sonido ha parado o se ha colgado: hay que cerrar y volver a abrir |
 | `BadRate` | Se han pedido menos de 8000 muestras por segundo, o más de 48 000 |
 | `Unsupported` | Un sistema sin micrófono, como WebAssembly |
 | `System(n)` | Otra cosa, con el número que le da el sistema |
@@ -131,9 +133,11 @@ El 29 de diciembre de 2026, con un tono de 440 Hz por un micrófono virtual, y c
 | --- | --- |
 | Linux | Ubuntu 24.04, con PulseAudio 16.1 y con PipeWire 1.0.5 |
 | Windows | Windows Server 2025, y Wine 9.0 |
-| Mac | macOS 15, con Intel y con chip de Apple |
+| Mac | macOS 15 con Intel; con chip de Apple, la versión 0.1.0 |
 
-En los tres: grabar, no leer durante cuatro segundos sin perder nada, y abrir y cerrar 60 veces. Sin probar: una voz por
+En los tres: grabar, no leer durante cuatro segundos sin perder nada, abrir y cerrar 60 veces, y dos a la vez. En Linux,
+además, sin micrófono, sin servidor de sonido, con el micrófono quitado a mitad y con el servidor colgado; en Windows, con
+el micrófono prohibido en los ajustes de privacidad. Sin probar: una voz por
 un micrófono físico, el aviso de permiso de macOS y un Mac que se queda sin ningún micrófono.
 
 `speech`, en Linux: con frases en español por un micrófono virtual, y con ruido, teclas y un zumbido. Los modelos eran los

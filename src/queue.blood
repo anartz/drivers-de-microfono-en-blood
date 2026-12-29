@@ -7,9 +7,6 @@ namespace mic
 /// How many blocks there are, of 50 ms: together, the five seconds that wait for whoever does not read.
 priv const BLOCKS: u64 = 100
 priv const A_SECOND: u32 = 20
-/// A microphone always brings something, even if nobody speaks. After this long with nothing, it is gone.
-priv const GONE_NS: u64 = 3000000000
-
 pub extern service Memory {
     priv fn calloc(n: u64, size: u64) -> u64 = "calloc"
     priv fn free(at: u64) = "free"
@@ -32,8 +29,8 @@ priv struct Queue {
     turn: u64
     from: u64
     left: u64
-    /// Since when nothing comes. 0 if it does.
-    quiet: u64
+    /// Since when nothing comes, if it does not.
+    quiet: Option<u64>
 }
 
 priv fn queue_read(mut q: Queue, mut to: [i16], ms: u64) -> u64 needs { Memory, Winmm, CoreAudio, std.sys.Clock } fails { Error } {
@@ -58,16 +55,18 @@ priv fn Queue.next(mut q: Queue, until: u64) -> bool needs { Memory, Winmm, Core
         let wait = if now < until { until - now } else { 0 }
         let full = is_full(mut q, wait)
         if full {
-            q.quiet = 0
+            q.quiet = .None
             if q.left >= 2 { return true }
             // It came back empty: it is of no use, but its turn has gone.
             q.give_back()?
             continue
         }
-        if q.quiet == 0 { q.quiet = std.num.max<u64>(now, 1) }
-        if std.sys.Clock.now() - q.quiet > GONE_NS {
+        let since = q.quiet ?? now
+        q.quiet = .Some(since)
+        if std.sys.Clock.now() - since > GONE_NS {
             // Unless it is that the person has not answered yet.
-            if !answered()? { q.quiet = std.sys.Clock.now() } else { fail .Lost }
+            if answered()? { fail .Lost }
+            q.quiet = .None
         }
         if std.sys.Clock.now() >= until { return false }
     }

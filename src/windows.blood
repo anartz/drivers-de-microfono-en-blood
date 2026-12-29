@@ -40,7 +40,7 @@ priv fn windows_open(rate: u32) -> Queue needs { Memory, Winmm } fails { Error }
             1 => fail .NotAllowed
             // There is no such device, or no driver for it.
             2 | 6 => fail .NoMicrophone
-            _ => fail .System(r.to_i32())
+            _ => fail code(r)
         }
     }
     let size = rate / A_SECOND * 2
@@ -54,10 +54,10 @@ priv fn windows_open(rate: u32) -> Queue needs { Memory, Winmm } fails { Error }
         q.blocks.push(block)
         let r = Winmm.prepare(device, block, HEADER)
         let r = if r == 0 { Winmm.add(device, block, HEADER) } else { r }
-        if r != 0 { windows_close(q); fail .System(r.to_i32()) }
+        if r != 0 { windows_close(q); fail code(r) }
     }
     let r = Winmm.start(device)
-    if r != 0 { windows_close(q); fail .System(r.to_i32()) }
+    if r != 0 { windows_close(q); fail code(r) }
     q
 }
 

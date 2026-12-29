@@ -51,7 +51,7 @@ pub service Mic {
     /// Starts to listen. On a Mac, the first time, the system asks the person; until they say yes, only silence is heard.
     fn open(options: Options) -> Line fails { Error }
     /// Puts in `to` what has been heard since the last time, and says how many samples. If there is nothing yet it waits
-    /// for something, `ms` at most: 0 does not wait. Whoever does not read for five seconds loses what was said.
+    /// for something, `ms` at most: 0 does not wait, and `std.u64.MAX` is in practice for ever. Whoever does not read for five seconds loses what was said.
     fn read(mut line: Line, mut to: [i16], ms: u64) -> u64 fails { Error }
     /// Stops listening.
     fn close(move line: Line)
@@ -86,3 +86,9 @@ pub layer Live: Mic needs { Memory, Winmm, CoreAudio, std.sys.Unix, std.sys.Net,
 }
 
 priv fn check_rate(rate: u32) fails { Error } { if rate < 8000 || rate > 48000 { fail .BadRate } }
+
+/// When a wait that starts now ends. Nobody waits for more than a day: it is what "for ever" comes down to.
+priv fn end_of(ms: u64) -> u64 needs { std.sys.Clock } { std.sys.Clock.now() + std.num.min<u64>(ms, 86400000) * 1000000 }
+
+/// A number of the system's, whatever it is.
+priv fn code(n: u32) -> Error { .System((n & 0x7fffffff).to_i32()) }

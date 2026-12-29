@@ -37,7 +37,7 @@ priv struct Queue {
 }
 
 priv fn queue_read(mut q: Queue, mut to: [i16], ms: u64) -> u64 needs { Memory, Winmm, CoreAudio, std.sys.Clock } fails { Error } {
-    let until = std.sys.Clock.now() + ms * 1000000
+    let until = end_of(ms)
     let n: u64 = 0
     while n < to.len() {
         if q.left == 0 && !q.next(if n == 0 { until } else { 0 })? { break }

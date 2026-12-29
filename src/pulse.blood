@@ -240,7 +240,7 @@ priv fn Pulse.answer(mut p: Pulse, tag: u32, until: u64) -> Vec<u8> needs { std.
             match number(mut r) ?? 0 {
                 ERR_ACCESS => fail .NotAllowed
                 ERR_NO_ENTITY => fail .NoMicrophone
-                code => fail .System(code.to_i32())
+                other => fail code(other)
             }
         }
         let now = std.sys.Clock.now()
@@ -283,7 +283,7 @@ priv fn Pulse.sort(mut p: Pulse) fails { Error } {
 
 priv fn pulse_read(mut p: Pulse, mut to: [i16], ms: u64) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     if to.len() == 0 { return 0 }
-    let until = std.sys.Clock.now() + ms * 1000000
+    let until = end_of(ms)
     p.sort()?
     // What has already come is taken without waiting. If there is nothing, it is looked at least once.
     loop (now: u64 = std.sys.Clock.now(), looked: bool = false) {

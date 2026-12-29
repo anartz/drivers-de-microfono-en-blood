@@ -40,6 +40,8 @@ priv fn hear(said: [Vec<u8>]) -> Vec<i16> needs { std.sys.Unix, std.sys.Net, std
     pulse_start(mut p, Options {}, Vec.filled<u8>(COOKIE, 0))?
     let out: Vec<i16> = []
     let to: [i16; 3] = [0; 3]
+    // The first time it waits for as long as it takes.
+    for x in to[..pulse_read(mut p, mut to, std.u64.MAX)?] { out.push(x) }
     loop {
         let n = pulse_read(mut p, mut to, 0)?
         if n == 0 { break out }
@@ -81,6 +83,7 @@ test "what the server refuses is said by its name" {
     provide { std.sys.Host } {
         assert (try hear([packet(CONTROL, numbers([CMD_ERROR, 1, ERR_ACCESS]))])) == .Err(.NotAllowed)
         assert (try hear(after_hello([packet(CONTROL, numbers([CMD_ERROR, 3, 15]))]))) == .Err(.System(15))
+        assert (try hear(after_hello([packet(CONTROL, numbers([CMD_ERROR, 3, NONE]))]))) == .Err(.System(0x7fffffff))
     }
 }
 

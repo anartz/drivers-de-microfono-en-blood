@@ -88,3 +88,7 @@ El 29 de diciembre de 2026, con un tono de 440 Hz por un micrófono virtual, y c
 
 En los tres: grabar, no leer durante cuatro segundos sin perder nada, y abrir y cerrar 60 veces. Sin probar: una voz por
 un micrófono físico, el aviso de permiso de macOS y un Mac que se queda sin ningún micrófono.
+
+## Licencia
+
+[MIT](LICENSE): cualquiera puede usarlo en su programa, también si es cerrado, conservando el aviso de la licencia.

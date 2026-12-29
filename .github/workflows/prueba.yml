@@ -46,6 +46,12 @@ jobs:
         run: |
           afplay tone.wav & sleep 2
           sh t.sh 20 ./example.out 2 mac.wav; echo "salida $?"; python3 prueba/hear.py mac.wav; kill %1
+      - name: comparar con otro grabador
+        if: always()
+        timeout-minutes: 4
+        run: |
+          python3 -m venv v && v/bin/pip -q install sounddevice; python3 prueba/tone.py largo.wav 90
+          perl -e 'alarm 100; exec @ARGV' bash prueba/comparar.sh v/bin/python ./example.out afplay largo.wav
       - name: retrasos
         if: always()
         timeout-minutes: 2
@@ -88,6 +94,13 @@ jobs:
           python prueba/tone.py tone.wav
           powershell -Command "(New-Object Media.SoundPlayer 'tone.wav').PlaySync()" & sleep 4
           ./example.exe 2 win.wav; echo "salida $?"; python prueba/hear.py win.wav
+      - name: comparar con otro grabador
+        if: always()
+        shell: bash
+        timeout-minutes: 4
+        run: |
+          python -m venv v && v/Scripts/python -m pip -q install sounddevice; python prueba/tone.py largo.wav 90
+          timeout 100 bash prueba/comparar.sh v/Scripts/python ./example.exe powershell -Command "(New-Object Media.SoundPlayer 'largo.wav').PlaySync()"
       - name: casos
         shell: bash
         run: |

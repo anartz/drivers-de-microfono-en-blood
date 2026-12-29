@@ -55,7 +55,7 @@ priv fn mac_open(rate: u32) -> Queue needs { CoreAudio } fails { Error } {
     let r = CoreAudio.property(1, [DEFAULT_INPUT, GLOBAL, 0], 0, 0, mut bytes, mut device)
     if r != 0 || device == 0 { fail .NoMicrophone }
     // If nobody has been asked yet, the system does it when it starts.
-    let _ = mac_asked()?
+    let answered = mac_asked()?
 
     let notice = CoreAudio.semaphore(0)
     // Whole numbers with sign, with nothing between them.
@@ -63,7 +63,7 @@ priv fn mac_open(rate: u32) -> Queue needs { CoreAudio } fails { Error } {
     let queue: u64 = 0
     let r = CoreAudio.create(format, CoreAudio.signal(), notice, 0, 0, 0, mut queue)
     if r != 0 { CoreAudio.release(notice); fail .System(r) }
-    let q = Queue { device: queue, notice, blocks: [], memory: 0, turn: 0, from: 0, left: 0, quiet: .None }
+    let q = Queue { device: queue, notice, blocks: [], memory: 0, turn: 0, from: 0, left: 0, quiet: .None, answered }
     for _ in 0..BLOCKS {
         let block: u64 = 0
         let r = CoreAudio.allocate(queue, rate / A_SECOND * 2, mut block)

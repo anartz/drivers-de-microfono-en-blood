@@ -31,6 +31,8 @@ priv struct Queue {
     left: u64
     /// Since when nothing comes, if it does not.
     quiet: Option<u64>
+    /// Whether the person has let this program listen. Until they do, what comes is silence.
+    answered: bool
 }
 
 priv fn queue_read(mut q: Queue, mut to: [i16], ms: u64) -> u64 needs { Memory, Winmm, CoreAudio, std.sys.Clock } fails { Error } {
@@ -51,6 +53,7 @@ priv fn queue_read(mut q: Queue, mut to: [i16], ms: u64) -> u64 needs { Memory, 
 /// Waits for the next block to be full, until that time. False if it is not.
 priv fn Queue.next(mut q: Queue, until: u64) -> bool needs { Memory, Winmm, CoreAudio, std.sys.Clock } fails { Error } {
     loop {
+        if !q.answered { q.answered = answered()? }
         let now = std.sys.Clock.now()
         let wait = if now < until { until - now } else { 0 }
         let full = is_full(mut q, wait)
@@ -65,7 +68,7 @@ priv fn Queue.next(mut q: Queue, until: u64) -> bool needs { Memory, Winmm, Core
         q.quiet = .Some(since)
         if std.sys.Clock.now() - since > GONE_NS {
             // Unless it is that the person has not answered yet.
-            if answered()? { fail .Lost }
+            if q.answered { fail .Lost }
             q.quiet = .None
         }
         if std.sys.Clock.now() >= until { return false }

@@ -63,7 +63,8 @@ fn listen() needs { mic.Mic } fails { mic.Error } {
 | `Unsupported` | Un sistema sin micrófono, como WebAssembly |
 | `System(n)` | Otra cosa, con el número que le da el sistema |
 
-En Mac, la primera vez, el sistema pregunta a la persona. Si el programa es una aplicación con su carpeta `.app`, su
+En Mac, la primera vez, el sistema pregunta a la persona. Hasta que contesta, `mic.Mic.asking(m)` es verdad y solo llega
+silencio; si dice que no, `read` falla con `NotAllowed`. Si el programa es una aplicación con su carpeta `.app`, su
 `Info.plist` necesita `NSMicrophoneUsageDescription`; si se arranca desde una terminal, el permiso es el de la terminal.
 
 ## Probar un programa sin micrófono
@@ -79,7 +80,8 @@ test "se oye lo que se dice" {
 }
 ```
 
-`mic.Fake.unplug()` lo desenchufa.
+`mic.Fake.unplug()` lo desenchufa. `mic.Fake.ask()` hace como que el sistema pide permiso, y `mic.Fake.answer(false)`, como
+que la persona dice que no.
 
 ## De voz a texto
 

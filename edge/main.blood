@@ -7,7 +7,7 @@ fn latency() needs { mic.Mic, std.sys.Clock, std.sys.Stdio } fails { mic.Error }
     let t = std.sys.Clock.now()
     let m = mic.Mic.open(mic.Options {})?
     defer mic.Mic.close(move m)
-    say("abrir: ${ms(t)} ms")
+    say("abrir: ${ms(t)} ms; preguntando a la persona: ${mic.Mic.asking(m)}")
     let to = Vec.filled<i16>(16000, 0)
     let u = std.sys.Clock.now()
     let n = mic.Mic.read(mut m, mut to, 0)?

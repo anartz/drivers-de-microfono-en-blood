@@ -1,0 +1,1 @@
+Package { name: "edge", entry: "edge.main", deps: [Dep { name: "mic", caps: [.Clock, .Env], allow_ffi: true }] }

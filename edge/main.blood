@@ -1,0 +1,61 @@
+namespace edge
+fn say(s: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(s) }
+fn ms(from: u64) -> u64 needs { std.sys.Clock } { (std.sys.Clock.now() - from) / 1000000 }
+fn nap(n: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(n)) }
+
+fn latency() needs { mic.Mic, std.sys.Clock, std.sys.Stdio } fails { mic.Error } {
+    let t = std.sys.Clock.now()
+    let m = mic.Mic.open(mic.Options {})?
+    defer mic.Mic.close(move m)
+    say("abrir: ${ms(t)} ms")
+    let to = Vec.filled<i16>(16000, 0)
+    let u = std.sys.Clock.now()
+    let n = mic.Mic.read(mut m, mut to, 0)?
+    say("leer sin esperar: $n muestras en ${ms(u)} ms")
+    let n = mic.Mic.read(mut m, mut to, 2000)?
+    say("primer sonido a los ${ms(t)} ms: $n muestras")
+    let most: u64 = 0
+    let last = std.sys.Clock.now()
+    for _ in 0..40 { let _ = mic.Mic.read(mut m, mut to, 1000)?; most = std.num.max<u64>(most, ms(last)); last = std.sys.Clock.now() }
+    say("entre lecturas, como mucho $most ms")
+    let big = Vec.filled<i16>(400000, 0)
+    nap(4000)
+    let total: u64 = 0
+    let u = std.sys.Clock.now()
+    while ms(u) < 400 { total += mic.Mic.read(mut m, mut big, 5)? }
+    say("tras 4 s sin leer: $total muestras (${total / 16} ms de voz) en ${ms(u)} ms")
+    let u = std.sys.Clock.now()
+    total = 0
+    while ms(u) < 2000 { total += mic.Mic.read(mut m, mut to, 100)? }
+    say("y luego sigue: ${total / 16} ms de voz en 2000 ms")
+}
+fn many(n: u64) needs { mic.Mic, std.sys.Clock, std.sys.Stdio } fails { mic.Error } {
+    let t = std.sys.Clock.now()
+    let to = Vec.filled<i16>(1600, 0)
+    for _ in 0..n { let m = mic.Mic.open(mic.Options { rate: 48000 })?; defer mic.Mic.close(move m); let _ = mic.Mic.read(mut m, mut to, 500)? }
+    say("$n veces abierto y cerrado en ${ms(t)} ms")
+    let a = mic.Mic.open(mic.Options {})?
+    defer mic.Mic.close(move a)
+    let b = mic.Mic.open(mic.Options { rate: 8000 })?
+    defer mic.Mic.close(move b)
+    let x = mic.Mic.read(mut a, mut to, 1000)?
+    let y = mic.Mic.read(mut b, mut to, 1000)?
+    say("dos a la vez: $x y $y")
+}
+fn until_lost() needs { mic.Mic, std.sys.Clock, std.sys.Stdio } fails { mic.Error } {
+    let m = mic.Mic.open(mic.Options {})?
+    defer mic.Mic.close(move m)
+    let to = Vec.filled<i16>(1600, 0)
+    say("escuchando")
+    let t = std.sys.Clock.now()
+    while ms(t) < 12000 { let _ = mic.Mic.read(mut m, mut to, 200) catch { e => { say("a los ${ms(t)} ms: $e"); fail e } } }
+    say("nadie lo ha quitado")
+}
+pub fn main() -> u8 {
+    provide { std.sys.Host, mic.System } {
+        let what = std.os.args()[0].clone()
+        let r = try { if what == "latency" { latency()? } else if what == "many" { many(60)? } else { until_lost()? } }
+        if r is .Err(e) { say("error: $e"); return 1 }
+        0
+    }
+}

@@ -1,5 +1,5 @@
 /// The driver, speech as text, and a program that shows how each is used.
 Workspace {
-    members: [".", "speech", "example", "dictate"]
+    members: [".", "speech", "example", "dictate", "edge"]
     toolchain: "0.0.26"
 }

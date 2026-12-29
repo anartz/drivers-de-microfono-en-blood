@@ -1,0 +1,96 @@
+name: prueba
+on: { push: { branches: [prueba-windows-mac] } }
+permissions: { contents: read }
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.26
+      - run: blood check && blood test
+      - run: |
+          for t in windows-x64 macos-arm64 macos-x64; do
+            for p in example edge; do blood build $p.main --release --target $t --emit ir -o hecho/$t/$p; done
+          done
+          tar -czf hecho.tar.gz hecho
+      - uses: actions/upload-artifact@v4
+        with: { name: hecho, path: hecho.tar.gz, retention-days: 1 }
+  mac:
+    needs: linux
+    strategy: { fail-fast: false, matrix: { include: [{ os: macos-15, t: macos-arm64 }, { os: macos-26, t: macos-arm64 }, { os: macos-15-intel, t: macos-x64 }] } }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: hecho }
+      # Con el compilador, como lo hara cualquiera. En Intel no lo hay, y se acaba a mano lo que hizo el de Linux.
+      - if: matrix.t == 'macos-arm64'
+        uses: anomalyco/blood/.github/actions/setup-blood@v0.0.26
+      - if: matrix.t == 'macos-arm64'
+        run: blood check && for p in example edge; do blood build $p.main --release -o $p.out; done
+      - if: always() && matrix.t == 'macos-arm64'
+        run: blood test
+      - if: matrix.t == 'macos-x64'
+        run: |
+          tar -xzf hecho.tar.gz
+          for p in example edge; do (cd hecho/${{ matrix.t }}/$p; sh ./bootstrap.sh >/dev/null 2>&1 || cc .obj/*.o -lm -lobjc -framework AudioToolbox -framework AVFoundation -framework CoreAudio -framework CoreFoundation -o blood0; cp blood0 $GITHUB_WORKSPACE/$p.out) || exit 1; done
+      - run: otool -L example.out; ls -la *.out
+      - name: sin micro
+        run: perl -e 'alarm 20; exec @ARGV' ./example.out 1 nada.wav || echo "salida $?"
+      - run: brew install --quiet --cask blackhole-2ch && brew install --quiet switchaudio-osx; sudo killall coreaudiod; sleep 5; SwitchAudioSource -a; SwitchAudioSource -t input -s "BlackHole 2ch"; SwitchAudioSource -t output -s "BlackHole 2ch"
+      - run: "python3 prueba/tone.py tone.wav; printf '#!/bin/sh\\nn=$1; shift; exec perl -e \\047alarm shift; exec @ARGV\\047 $n \"$@\"\\n' > t.sh; cat t.sh"
+      - name: grabar
+        timeout-minutes: 2
+        run: |
+          afplay tone.wav & sleep 2
+          sh t.sh 20 ./example.out 2 mac.wav; echo "salida $?"; python3 prueba/hear.py mac.wav; kill %1
+      - name: retrasos
+        if: always()
+        timeout-minutes: 2
+        run: |
+          afplay tone.wav & sleep 1
+          sh t.sh 60 ./edge.out latency; echo "salida $?"; kill %1
+      - name: muchas veces
+        if: always()
+        timeout-minutes: 3
+        run: |
+          sh t.sh 100 ./edge.out many & P=$!; sleep 20; sample $P 2 2>/dev/null | head -60; wait $P; echo "salida $?"
+      - name: desenchufar
+        if: always()
+        timeout-minutes: 2
+        run: |
+          sh t.sh 30 ./edge.out lost & sleep 3; sudo rm -rf /Library/Audio/Plug-Ins/HAL/BlackHole2ch.driver; sudo killall coreaudiod; wait %1; echo "salida $?"
+  windows:
+    needs: linux
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: hecho }
+      - shell: pwsh
+        run: |
+          tar -xzf hecho.tar.gz
+          foreach ($p in 'example', 'edge') { Push-Location hecho/windows-x64/$p; try { ./bootstrap.ps1 } catch { Write-Host $_ }; if (-not (Test-Path blood0.exe)) { & 'C:\Program Files\LLVM\bin\clang.exe' -fuse-ld=lld (Get-ChildItem .obj/*.obj).FullName -fms-runtime-lib=dll -lwinmm -lkernel32 -lsynchronization -lbcrypt -lws2_32 -llegacy_stdio_definitions -ladvapi32 -lshell32 -luser32 -lntdll -o blood0.exe }; Get-ChildItem *.exe; Copy-Item blood0.exe "$env:GITHUB_WORKSPACE/$p.exe"; Pop-Location }
+      - { name: sin micro, shell: bash, run: './example.exe 1 nada.wav || echo "salida $?"' }
+      - uses: LABSN/sound-ci-helpers@19599c3a177e6420c061a473b5aa63d1bc73c925
+      - name: prohibido por la privacidad
+        shell: bash
+        run: |
+          K='HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone'
+          MSYS_NO_PATHCONV=1 reg add "$K" /v Value /t REG_SZ /d Deny /f; ./example.exe 1 nada.wav || echo "salida $?"
+          MSYS_NO_PATHCONV=1 reg add "$K" /v Value /t REG_SZ /d Allow /f
+      - name: grabar
+        shell: bash
+        run: |
+          python prueba/tone.py tone.wav
+          powershell -Command "(New-Object Media.SoundPlayer 'tone.wav').PlaySync()" & sleep 4
+          ./example.exe 2 win.wav; echo "salida $?"; python prueba/hear.py win.wav
+      - name: casos
+        shell: bash
+        run: |
+          powershell -Command "(New-Object Media.SoundPlayer 'tone.wav').PlaySync()" & sleep 2
+          timeout 40 ./edge.exe latency || echo "salida $?"
+          timeout 60 ./edge.exe many || echo "salida $?"

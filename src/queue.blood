@@ -18,6 +18,7 @@ pub extern service Memory {
 }
 
 priv struct Queue {
+    rate: u32
     /// What the system calls the microphone, and what it gives notice with.
     device: u64
     notice: u64
@@ -53,7 +54,7 @@ priv fn queue_read(mut q: Queue, mut to: [i16], ms: u64) -> u64 needs { Memory, 
 /// Waits for the next block to be full, until that time. False if it is not.
 priv fn Queue.next(mut q: Queue, until: u64) -> bool needs { Memory, Winmm, CoreAudio, std.sys.Clock } fails { Error } {
     loop {
-        if !q.answered { q.answered = answered()? }
+        if !q.answered { q.hear_answer()? }
         let now = std.sys.Clock.now()
         let wait = if now < until { until - now } else { 0 }
         let full = is_full(mut q, wait)
@@ -92,9 +93,15 @@ priv fn is_full(mut q: Queue, ns: u64) -> bool needs { Memory, Winmm, CoreAudio 
     false
 }
 
-priv fn answered() -> bool needs { CoreAudio } fails { Error } {
-    if std.os.target() is .MacOs { return mac_asked()? }
-    true
+/// Whether the person has answered at last. If they said yes it is opened again, in case what was opened before they did
+/// stayed deaf.
+priv fn Queue.hear_answer(mut q: Queue) needs { CoreAudio } fails { Error } {
+    if std.os.target() is .MacOs {
+        if !mac_asked()? { return }
+        let fresh = mac_open(q.rate)?
+        mac_close(q)
+        q = fresh
+    }
 }
 
 priv fn queue_close(move q: Queue) needs { Memory, Winmm, CoreAudio } {

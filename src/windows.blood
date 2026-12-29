@@ -45,7 +45,7 @@ priv fn windows_open(rate: u32) -> Queue needs { Memory, Winmm } fails { Error }
     }
     let size = rate / A_SECOND * 2
     let memory = Memory.calloc(BLOCKS, (HEADER + size).to_u64())
-    let q = Queue { device, notice, blocks: [], memory, turn: 0, from: 0, left: 0, quiet: .None, answered: true }
+    let q = Queue { rate, device, notice, blocks: [], memory, turn: 0, from: 0, left: 0, quiet: .None, answered: true }
     if memory == 0 { windows_close(q); fail .System(7) }
     for i in 0..BLOCKS {
         let block = memory + i * HEADER.to_u64()

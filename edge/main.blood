@@ -13,7 +13,7 @@ fn latency() needs { mic.Mic, std.sys.Clock, std.sys.Stdio } fails { mic.Error }
     let n = mic.Mic.read(mut m, mut to, 0)?
     say("leer sin esperar: $n muestras en ${ms(u)} ms")
     let n = mic.Mic.read(mut m, mut to, 2000)?
-    say("primer sonido a los ${ms(t)} ms: $n muestras")
+    say("primer sonido a los ${ms(t)} ms: $n muestras; preguntando: ${mic.Mic.asking(m)}")
     let most: u64 = 0
     let last = std.sys.Clock.now()
     for _ in 0..40 { let _ = mic.Mic.read(mut m, mut to, 1000)?; most = std.num.max<u64>(most, ms(last)); last = std.sys.Clock.now() }

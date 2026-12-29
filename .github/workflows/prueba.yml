@@ -13,6 +13,8 @@ jobs:
           for t in windows-x64 macos-arm64 macos-x64; do
             for p in example edge; do blood build $p.main --release --target $t --emit ir -o hecho/$t/$p; done
           done
+          bash prueba/permiso.sh
+          for p in example edge; do blood build $p.main --release --target macos-x64 --emit ir -o hecho/macos-x64/${p}si; done
           tar -czf hecho.tar.gz hecho
       - uses: actions/upload-artifact@v4
         with: { name: hecho, path: hecho.tar.gz, retention-days: 1 }
@@ -29,13 +31,13 @@ jobs:
       - if: matrix.t == 'macos-arm64'
         uses: anomalyco/blood/.github/actions/setup-blood@v0.0.26
       - if: matrix.t == 'macos-arm64'
-        run: blood check && for p in example edge; do blood build $p.main --release -o $p.out; done
+        run: blood check && for p in example edge; do blood build $p.main --release -o $p.out; done && bash prueba/permiso.sh && for p in example edge; do blood build $p.main --release -o ${p}si.out; done && git checkout src
       - if: always() && matrix.t == 'macos-arm64'
         run: blood test
       - if: matrix.t == 'macos-x64'
         run: |
           tar -xzf hecho.tar.gz
-          for p in example edge; do (cd hecho/${{ matrix.t }}/$p; sh ./bootstrap.sh >/dev/null 2>&1 || cc .obj/*.o -lm -lobjc -framework AudioToolbox -framework AVFoundation -framework CoreAudio -framework CoreFoundation -o blood0; cp blood0 $GITHUB_WORKSPACE/$p.out) || exit 1; done
+          for p in example edge examplesi edgesi; do (cd hecho/${{ matrix.t }}/$p; sh ./bootstrap.sh >/dev/null 2>&1 || cc .obj/*.o -lm -lobjc -framework AudioToolbox -framework AVFoundation -framework CoreAudio -framework CoreFoundation -o blood0; cp blood0 $GITHUB_WORKSPACE/$p.out) || exit 1; done
       - run: otool -L example.out; ls -la *.out
       - name: sin micro
         run: perl -e 'alarm 20; exec @ARGV' ./example.out 1 nada.wav || echo "salida $?"
@@ -52,6 +54,13 @@ jobs:
         run: |
           python3 -m venv v && v/bin/pip -q install sounddevice; python3 prueba/tone.py largo.wav 90
           perl -e 'alarm 100; exec @ARGV' bash prueba/comparar.sh v/bin/python ./example.out afplay largo.wav
+      - name: la persona dice que si
+        if: always()
+        timeout-minutes: 2
+        run: |
+          afplay tone.wav & sleep 2
+          for i in 1 2 3; do sh t.sh 20 ./examplesi.out 2 si$i.wav; done; echo "salida $?"; python3 prueba/hear.py si2.wav; python3 prueba/cortes.py si?.wav
+          sh t.sh 60 ./edgesi.out latency; echo "salida $?"; kill %1
       - name: retrasos
         if: always()
         timeout-minutes: 2

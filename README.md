@@ -39,7 +39,8 @@ fn listen() needs { mic.Mic } fails { mic.Error } {
 
 - Con `0` en vez de `100`, `read` no espera nunca: sirve para mirar en cada fotograma de una ventana.
 - Hay que leer a menudo: lo que se oye se guarda cinco segundos y, a partir de ahí, se pierde.
-- Se oye el micrófono elegido en los ajustes del sistema.
+- Se oye el micrófono elegido en los ajustes del sistema. Si se desenchufa, `read` falla con `Lost`; en Mac, si queda
+  otro micrófono, sigue con ese.
 
 [`example`](example/main.blood) graba en un WAV: `blood run example.main -- 5 voz.wav`.
 

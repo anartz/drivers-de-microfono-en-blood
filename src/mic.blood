@@ -31,6 +31,7 @@ pub enum Error {
     /// The rate is not between 8000 and 48000.
     BadRate
     /// It was heard, and it is not any more: it was unplugged, or the sound server stopped. Close it and open it again.
+    /// A Mac that has another microphone goes on with that one instead.
     Lost
     /// This system has no way to listen, such as WebAssembly.
     Unsupported

@@ -7,7 +7,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.26
+      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.28
       - run: blood check && blood test
       - run: |
           for t in windows-x64 macos-arm64 macos-x64; do
@@ -29,7 +29,7 @@ jobs:
         with: { name: hecho }
       # Con el compilador, como lo hara cualquiera. En Intel no lo hay, y se acaba a mano lo que hizo el de Linux.
       - if: matrix.t == 'macos-arm64'
-        uses: anomalyco/blood/.github/actions/setup-blood@v0.0.26
+        uses: anomalyco/blood/.github/actions/setup-blood@v0.0.28
       - if: matrix.t == 'macos-arm64'
         run: blood check && for p in example edge; do blood build $p.main --release -o $p.out; done && bash prueba/permiso.sh && for p in example edge; do blood build $p.main --release -o ${p}si.out; done && git checkout src
       - if: always() && matrix.t == 'macos-arm64'

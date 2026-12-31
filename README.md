@@ -1,7 +1,8 @@
 # drivers-de-microfono-en-blood
 
-El micrófono, para cualquier programa hecho en [Blood](https://blood-lang.org) 0.0.28; también vale con la 0.0.26 y la
-0.0.27. Todo en Blood: sin C, sin nada que instalar y sin otros paquetes. En Linux añade unos 9 KB al programa.
+El micrófono, para cualquier programa hecho en [Blood](https://blood-lang.org) 0.0.29; también vale con la 0.0.26, la
+0.0.27 y la 0.0.28. Todo en Blood: sin C, sin nada que instalar y sin otros paquetes. En Linux añade unos 8 KB al
+programa.
 
 | Sistema | Con qué habla | Hace falta |
 | --- | --- | --- |
